@@ -23,7 +23,15 @@ Agent 仅在用户明确指定的工作目录内执行安装和配置操作。�
 - 操作系统为 Windows（当前版本已在 Windows 上完成验收）；
 - Node.js 版本为 20 或更高；
 - npm 可用；
-- WorkBuddy / CodeBuddy 已安装并完成登录。
+- WorkBuddy 已安装，且内置的 CodeBuddy CLI 已登录。
+
+WorkBuddy GUI 的登录状态不会传递给独立启动的 CLI。如果用户只登录了 GUI，需要先执行：
+
+~~~powershell
+workbuddy-subagent login
+~~~
+
+默认使用微信登录；可用 `--method external`、`--method iOA` 或 `--method selfhosted` 选择其他方式。浏览器未自动打开时，命令会打印登录 URL。登录成功后 Bridge 会把 access token 保存到 `%LOCALAPPDATA%\workbuddy-subagent-bridge\auth.json`，供后续 ACP 子进程使用；该文件属于用户凭据，不要共享或提交。
 
 执行：
 
@@ -61,6 +69,8 @@ workbuddy-subagent doctor
 
 只有在 Node.js、npm、WorkBuddy、CodeBuddy CLI、ACP 和模型目录等关键项目均检查通过后，才继续配置 MCP。若诊断失败，应把完整输出交给主 Agent 和用户，不要通过修改 PATH 或删除配置来掩盖问题。
 
+`doctor` 会检查 Bridge 的凭据存储（`auth` 项）；该文件由 `workbuddy-subagent login` 生成。
+
 ### 4. 生成 MCP 配置
 
 在用户指定的临时目录或项目目录生成配置：
@@ -82,6 +92,8 @@ workbuddy-subagent init --client codex --output .\workbuddy-mcp.json
 3. 能调用 `workbuddy_models`；
 4. 能创建一个最小的只读 `plan` 任务；
 5. 能查询任务状态并读取最终报告。
+
+如果第 4 步返回 `Authentication required`，说明 CLI 尚未登录。此时应停止验证并要求用户先运行 `workbuddy-subagent login`，不要把失败任务当作安装成功。
 
 验证任务不得修改项目文件。只有用户明确要求进行真实编辑测试时，才可以使用 `default`、`acceptEdits`、`bypassPermissions` 或 `fullAccess` 等更高权限模式。
 

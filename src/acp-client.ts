@@ -2,14 +2,41 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface } from "node:readline";
 import { randomUUID } from "node:crypto";
 import { isRecord, textFromContent } from "./utils.js";
+import { readStoredAuthToken } from "./auth-store.js";
+
+// WorkBuddy 5.8+ ships only dist/codebuddy-lite-wb.mjs. Without this variable,
+// --acp and -p try to load the removed headless bundle and exit immediately.
+export function codebuddyChildEnv(productConfigPath?: string | null): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, CODEBUDDY_FORCE_LITE_WB_BUNDLE: "1" };
+  const token = readStoredAuthToken();
+  if (token) env.CODEBUDDY_AUTH_TOKEN = token;
+  // The GUI catalog lives in this cache. Stdio ACP still advertises the embedded
+  // menu, but the child resolves model ids against the same file the app uses.
+  if (productConfigPath) {
+    env.ACC_PRODUCT_CONFIG_PATH = productConfigPath;
+    // Since CodeBuddy 2.17x the CLI ignores ACC_PRODUCT_CONFIG_PATH unless it
+    // identifies as a WorkBuddy desktop child.
+    env.CODEBUDDY_HOST = "workbuddy-desktop";
+  }
+  return env;
+}
+
+export class PromptRefusedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PromptRefusedError";
+  }
+}
 
 export interface AcpClientOptions {
   cliPath: string;
   cwd: string;
   permissionMode: string;
   modelId?: string;
+  productConfigPath?: string | null;
   noSessionPersistence?: boolean;
   onServerRequest?: (request: AcpServerRequest) => Promise<unknown>;
+  onNotification?: (method: string, params: unknown) => void;
   onExit?: (error: Error) => void;
 }
 
@@ -51,13 +78,16 @@ export class AcpClient {
   }
 
   static async start(options: AcpClientOptions): Promise<AcpClient> {
-    const args = [options.cliPath, "--acp", "--permission-mode", options.permissionMode];
+    // CodeBuddy 2.161 keeps stdio ACP inside the server-mode strategy.
+    // --acp alone selects the headless one-shot path and exits 0.
+    const args = [options.cliPath, "--serve", "--acp", "--permission-mode", options.permissionMode];
     if (options.modelId) args.push("--model", options.modelId);
     if (options.noSessionPersistence) args.push("--no-session-persistence");
     const child = spawn(process.execPath, args, {
       cwd: options.cwd,
       windowsHide: true,
-      stdio: ["pipe", "pipe", "pipe"]
+      stdio: ["pipe", "pipe", "pipe"],
+      env: codebuddyChildEnv(options.productConfigPath)
     });
     const client = new AcpClient(options, child);
     await client.request("initialize", {
@@ -84,12 +114,25 @@ export class AcpClient {
       sessionId,
       prompt: [{ type: "text", text: message }]
     });
+    if (isRecord(result) && result.stopReason === "refusal") throw refusalError(result);
     const text = isRecord(result) ? textFromContent(result.content) || textFromContent(result.message) : "";
     return { text, updates: [...this.updates] };
   }
 
   async cancel(sessionId: string): Promise<void> {
     await this.request("session/cancel", { sessionId });
+  }
+
+  async authenticate(methodId: string): Promise<unknown> {
+    return this.request("authenticate", { methodId });
+  }
+
+  async getUserInfo(): Promise<unknown> {
+    return this.request("_codebuddy.ai/getUserInfo", {});
+  }
+
+  async setConfigOption(sessionId: string, configId: string, value: string): Promise<unknown> {
+    return this.request("session/set_config_option", { sessionId, configId, value });
   }
 
   async close(): Promise<void> {
@@ -137,6 +180,9 @@ export class AcpClient {
     if (value.method === "session/update" && isRecord(value.params)) {
       this.updates.push({ sessionId: typeof value.params.sessionId === "string" ? value.params.sessionId : undefined, update: value.params.update, raw: value });
     }
+    if (typeof value.method === "string" && value.id === undefined) {
+      this.options.onNotification?.(value.method, value.params);
+    }
   }
 
   private async handleServerRequest(request: AcpServerRequest): Promise<void> {
@@ -153,6 +199,29 @@ export class AcpClient {
     for (const pending of this.pending.values()) pending.reject(error);
     this.pending.clear();
   }
+}
+
+// ACP reports a rejected prompt as stopReason=refusal with the provider error in
+// _meta. Left unhandled, session_start would look successful with empty text.
+function refusalError(result: Record<string, unknown>): PromptRefusedError {
+  const meta = isRecord(result._meta) ? result._meta : {};
+  const raw = meta["codebuddy.ai/errorMessage"];
+  let message = "no reason provided";
+  let details = "";
+  if (typeof raw === "string") {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (isRecord(parsed) && typeof parsed.message === "string") message = parsed.message;
+      if (isRecord(parsed) && isRecord(parsed.data) && typeof parsed.data.details === "string") details = parsed.data.details;
+    } catch {
+      message = raw;
+    }
+  }
+  const reason = details ? `${message} (${details})` : message;
+  const hint = /authentication required|not logged in|sign in/i.test(reason)
+    ? " Run workbuddy-subagent login; the WorkBuddy desktop login is not shared with standalone ACP."
+    : "";
+  return new PromptRefusedError(`WorkBuddy refused the prompt: ${reason}.${hint}`);
 }
 
 export function extractUpdateText(updates: AcpUpdate[]): string {

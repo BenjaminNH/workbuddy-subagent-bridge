@@ -17,8 +17,7 @@ export type PermissionMode =
   | "auto"
   | "dontAsk"
   | "bypassPermissions"
-  | "fullAccess"
-  | "delegate";
+  | "fullAccess";
 
 export interface TaskRecord {
   taskId: string;
@@ -27,6 +26,7 @@ export interface TaskRecord {
   cwd: string;
   modelId?: string;
   permissionMode: PermissionMode;
+  reasoningEffort?: string;
   status: TaskStatus;
   acceptanceCriteria?: string;
   createdAt: string;
@@ -51,6 +51,7 @@ export interface ModelInfo {
   maxInputTokens?: number;
   supportsImages?: boolean;
   supportsReasoning?: boolean;
+  isDefault?: boolean;
   source?: string;
   fetchedAt?: string;
 }
@@ -60,6 +61,7 @@ export interface SessionStartInput {
   prompt: string;
   modelId?: string;
   permissionMode?: PermissionMode;
+  reasoningEffort?: string;
   acceptanceCriteria?: string;
   backend?: "auto" | BackendKind;
   waitForCompletion?: boolean;

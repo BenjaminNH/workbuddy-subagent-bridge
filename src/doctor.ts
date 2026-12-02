@@ -4,6 +4,8 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { defaultProductConfigPath, readLiveModelCatalog } from "./model-catalog.js";
+import { readStoredAuthToken } from "./auth-store.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -14,7 +16,8 @@ export interface DoctorReport {
   data: { ok: boolean; path: string; error?: string };
   cli: { ok: boolean; path: string; version?: string; error?: string };
   acp: { ok: boolean; transport: "stdio"; error?: string };
-  models: { ok: boolean; count?: number; error?: string };
+  models: { ok: boolean; count?: number; source?: string; error?: string };
+  auth: { ok: boolean; source?: "token-store"; error?: string };
 }
 
 export function defaultCliPath(): string {
@@ -33,7 +36,8 @@ export async function runDoctor(cliPath = defaultCliPath()): Promise<DoctorRepor
     data: { ok: false, path: dataPath },
     cli: { ok: false, path: cliPath },
     acp: { ok: false, transport: "stdio" },
-    models: { ok: false }
+    models: { ok: false },
+    auth: { ok: false }
   };
   try {
     const npm = process.platform === "win32" ? "npm.cmd" : "npm";
@@ -63,25 +67,40 @@ export async function runDoctor(cliPath = defaultCliPath()): Promise<DoctorRepor
     report.cli.error = error instanceof Error ? error.message : String(error);
     return report;
   }
-  try {
-    const { AcpClient } = await import("./acp-client.js");
-    const client = await AcpClient.start({ cliPath, cwd: process.cwd(), permissionMode: "plan", noSessionPersistence: true });
-    report.acp.ok = true;
+  const productConfigPath = defaultProductConfigPath();
+  if (productConfigPath) {
     try {
-      const session = await client.newSession();
-      const models = session.models;
-      const availableModels = models && typeof models === "object" && models !== null && "availableModels" in models
-        ? (models as { availableModels?: unknown }).availableModels
-        : undefined;
-      report.models = { ok: Array.isArray(availableModels), count: Array.isArray(availableModels) ? availableModels.length : 0 };
-      if (!report.models.ok) report.models.error = "ACP session/new returned no availableModels";
+      const live = await readLiveModelCatalog(productConfigPath);
+      if (live.length) report.models = { ok: true, count: live.length, source: "workbuddy-product-config" };
+      else report.models.error = "WorkBuddy product config has no cli agent models";
     } catch (error) {
       report.models.error = error instanceof Error ? error.message : String(error);
+    }
+  }
+  try {
+    const { AcpClient } = await import("./acp-client.js");
+    const client = await AcpClient.start({ cliPath, cwd: process.cwd(), permissionMode: "plan", productConfigPath, noSessionPersistence: true });
+    report.acp.ok = true;
+    if (!report.models.ok) {
+      try {
+        const session = await client.newSession();
+        const models = session.models;
+        const availableModels = models && typeof models === "object" && models !== null && "availableModels" in models
+          ? (models as { availableModels?: unknown }).availableModels
+          : undefined;
+        report.models = { ok: Array.isArray(availableModels) && availableModels.length > 0, count: Array.isArray(availableModels) ? availableModels.length : 0, source: "codebuddy-acp session/new" };
+        if (!report.models.ok) report.models.error = "ACP session/new returned no availableModels";
+      } catch (error) {
+        report.models.error = error instanceof Error ? error.message : String(error);
+      }
     }
     await client.close();
   } catch (error) {
     report.acp.error = error instanceof Error ? error.message : String(error);
   }
+  report.auth = readStoredAuthToken()
+    ? { ok: true, source: "token-store" }
+    : { ok: false, error: "Run workbuddy-subagent login" };
   return report;
 }
 

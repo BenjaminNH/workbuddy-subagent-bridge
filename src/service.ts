@@ -1,29 +1,29 @@
 import { resolve } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { AcpClient, extractUpdateText, type AcpServerRequest } from "./acp-client.js";
+import { AcpClient, PromptRefusedError, codebuddyChildEnv, extractUpdateText, type AcpServerRequest, type AcpUpdate } from "./acp-client.js";
 import { defaultCliPath } from "./doctor.js";
 import { logEvent } from "./logger.js";
+import { defaultCatalogModelId, defaultProductConfigPath, readFullModelCatalog, readLiveModelCatalog } from "./model-catalog.js";
 import { TaskRegistry } from "./task-registry.js";
 import { newTaskId, now } from "./utils.js";
 import type { ModelInfo, PermissionMode, PermissionRequestRecord, SessionMessageInput, SessionResult, SessionStartInput, TaskRecord } from "./types.js";
 import { isRecord } from "./utils.js";
 
 const execFileAsync = promisify(execFile);
-// Deliberately local validation defaults. A future published package should
-// require the caller to choose a model instead of assuming this order.
-const LOCAL_TEST_MODEL_PRIORITY = ["hy4-preview", "deepseek-v4.1-flash"];
+// Used only when the WorkBuddy product cache is missing. That cache is the GUI list.
+const LOCAL_TEST_MODEL_PRIORITY = ["auto", "glm-5v-turbo"];
 
 export class BridgeService {
   private readonly clients = new Map<string, AcpClient>();
   private readonly permissionWaiters = new Map<string, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
   private readonly taskQueues = new Map<string, Promise<void>>();
   private readonly reports = new Map<string, { text: string; updates: unknown[] }>();
-  private modelCatalog: ModelInfo[] = [];
 
   constructor(
     private readonly registry: TaskRegistry,
-    private readonly cliPath = defaultCliPath()
+    private readonly cliPath = defaultCliPath(),
+    private readonly productConfigPath: string | null = defaultProductConfigPath()
   ) {}
 
   async start(input: SessionStartInput): Promise<SessionResult> {
@@ -36,6 +36,7 @@ export class BridgeService {
       cwd,
       modelId: input.modelId,
       permissionMode,
+      reasoningEffort: input.reasoningEffort,
       status: "created",
       acceptanceCriteria: input.acceptanceCriteria,
       createdAt: now(),
@@ -47,7 +48,7 @@ export class BridgeService {
     if (backend === "cli") return this.runCliFallback(task, input.prompt);
     let client: AcpClient | undefined;
     try {
-      const models = input.modelId ? [input.modelId] : LOCAL_TEST_MODEL_PRIORITY;
+      const models = await this.modelCandidates(input.modelId);
       let lastError: unknown;
       let selectedModel: string | undefined;
       for (const candidate of models) {
@@ -57,12 +58,13 @@ export class BridgeService {
             cwd,
             permissionMode,
             modelId: candidate,
+            productConfigPath: this.productConfigPath,
             onServerRequest: (request) => this.handleServerRequest(task.taskId, request),
             onExit: (error) => this.handleClientExit(task.taskId, error)
           });
           const session = await client.newSession();
+          if (input.reasoningEffort) await client.setConfigOption(session.sessionId, "thought_level", input.reasoningEffort);
           selectedModel = candidate;
-          if (session.models) this.modelCatalog = normalizeModels(session.models, now());
           task.modelId = selectedModel;
           task.sessionId = session.sessionId;
           break;
@@ -87,11 +89,15 @@ export class BridgeService {
         .catch((error) => this.handleBackgroundPromptFailure(task.taskId, error));
       return { task: (await this.registry.get(task.taskId))!, text: "", updates: [] };
     } catch (error) {
-      if (client) await client.close();
+      if (client) {
+        this.clients.delete(task.taskId);
+        await client.close();
+      }
       const message = error instanceof Error ? error.message : String(error);
       const current = await this.registry.get(task.taskId);
       if (current?.submitted) {
-        await this.registry.update(task.taskId, { status: "uncertain", lastError: message });
+        const status = error instanceof PromptRefusedError ? "failed" : "uncertain";
+        await this.registry.update(task.taskId, { status, lastError: message });
         throw error;
       }
       if (input.backend !== "acp") return this.runCliFallback(task, input.prompt, message);
@@ -113,6 +119,7 @@ export class BridgeService {
           cwd: task.cwd,
           permissionMode: task.permissionMode,
           modelId: task.modelId,
+          productConfigPath: this.productConfigPath,
           onServerRequest: (request) => this.handleServerRequest(task.taskId, request),
           onExit: (error) => this.handleClientExit(task.taskId, error)
         });
@@ -125,6 +132,7 @@ export class BridgeService {
         }
         this.clients.set(task.taskId, client);
       }
+      if (task.reasoningEffort) await client.setConfigOption(task.sessionId, "thought_level", task.reasoningEffort);
       const result = await this.sendInternal(task, client, input.message);
       this.reports.set(task.taskId, { text: result.text, updates: result.updates });
       return result;
@@ -160,7 +168,7 @@ export class BridgeService {
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         if (!/method not found|session\/cancel/i.test(message)) throw error;
-        // WorkBuddy 2.137.1 exposes ACP prompt/session but rejects the
+        // The current CLI exposes ACP prompt/session but rejects the
         // standard session/cancel method. Killing this task-local process is
         // the safe compatibility fallback; the persisted session can still
         // be loaded by the next session_send.
@@ -198,16 +206,21 @@ export class BridgeService {
     return (await this.registry.get(taskId))!;
   }
 
-  async listModels(): Promise<ModelInfo[]> {
-    if (this.modelCatalog.length) return [...this.modelCatalog];
+  async listModels(all = false): Promise<ModelInfo[]> {
+    const live = await this.liveCatalog();
+    if (all && this.productConfigPath) {
+      const full = await readFullModelCatalog(this.productConfigPath);
+      if (full.length) return full;
+    }
+    if (live.length) return live;
     let lastError: unknown;
     for (const modelId of LOCAL_TEST_MODEL_PRIORITY) {
       let client: AcpClient | undefined;
       try {
-        client = await AcpClient.start({ cliPath: this.cliPath, cwd: process.cwd(), permissionMode: "plan", modelId, noSessionPersistence: true });
+        client = await AcpClient.start({ cliPath: this.cliPath, cwd: process.cwd(), permissionMode: "plan", modelId, productConfigPath: this.productConfigPath, noSessionPersistence: true });
         const session = await client.newSession();
-        this.modelCatalog = normalizeModels(session.models, now());
-        return [...this.modelCatalog];
+        const models = normalizeModels(session.models, now());
+        if (models.length) return models;
       } catch (error) {
         lastError = error;
       } finally {
@@ -220,7 +233,17 @@ export class BridgeService {
   private async sendInternal(task: TaskRecord, client: AcpClient, message: string): Promise<SessionResult> {
     logEvent("task_prompt_submitted", { taskId: task.taskId, backend: task.backend });
     await this.registry.update(task.taskId, { status: "running", submitted: true });
-    const response = await client.prompt(task.sessionId!, message);
+    let response: { text: string; updates: AcpUpdate[] };
+    try {
+      response = await client.prompt(task.sessionId!, message);
+    } catch (error) {
+      // A refusal is deterministic: the prompt never ran, so it must not be
+      // replayed and must not leave the task looking successfully reviewed.
+      if (error instanceof PromptRefusedError) {
+        await this.registry.update(task.taskId, { status: "failed", lastError: error.message });
+      }
+      throw error;
+    }
     const text = response.text || extractUpdateText(response.updates);
     const current = await this.registry.get(task.taskId);
     if (current?.status !== "cancelled" && current?.status !== "completed") {
@@ -277,14 +300,25 @@ export class BridgeService {
     return task;
   }
 
+  private async liveCatalog(): Promise<ModelInfo[]> {
+    if (!this.productConfigPath) return [];
+    return readLiveModelCatalog(this.productConfigPath);
+  }
+
+  private async modelCandidates(explicit?: string): Promise<string[]> {
+    if (explicit) return [explicit];
+    const preferred = defaultCatalogModelId(await this.liveCatalog());
+    return preferred ? [preferred] : LOCAL_TEST_MODEL_PRIORITY;
+  }
+
   private async runCliFallback(task: TaskRecord, prompt: string, preflightError?: string): Promise<SessionResult> {
-    const modelId = task.modelId ?? "hy4-preview";
+    const modelId = task.modelId ?? defaultCatalogModelId(await this.liveCatalog()) ?? LOCAL_TEST_MODEL_PRIORITY[0];
     task.backend = "cli";
     task.modelId = modelId;
     await this.registry.put(task);
     await this.registry.update(task.taskId, { status: "running", submitted: true, lastError: preflightError });
     try {
-      const commandResult = await execFileAsync(process.execPath, [this.cliPath, "-p", "--output-format", "json", "--no-session-persistence", "--permission-mode", task.permissionMode, "--model", modelId, prompt], { cwd: task.cwd, timeout: 30 * 60 * 1000, maxBuffer: 10 * 1024 * 1024 });
+      const commandResult = await execFileAsync(process.execPath, [this.cliPath, "-p", "--output-format", "json", "--no-session-persistence", "--permission-mode", task.permissionMode, "--model", modelId, prompt], { cwd: task.cwd, timeout: 30 * 60 * 1000, maxBuffer: 10 * 1024 * 1024, env: codebuddyChildEnv(this.productConfigPath) });
       let text = commandResult.stdout.trim();
       try {
         const parsed = JSON.parse(text) as unknown;
@@ -321,8 +355,9 @@ export class BridgeService {
     const current = await this.registry.get(taskId);
     if (!current) return;
     if (current.status === "cancelled" || current.status === "completed") return;
-    await this.registry.update(taskId, { status: current.submitted ? "uncertain" : "failed", lastError: message });
-    logEvent("task_prompt_failed", { taskId, status: current.submitted ? "uncertain" : "failed" });
+    const status = error instanceof PromptRefusedError || !current.submitted ? "failed" : "uncertain";
+    await this.registry.update(taskId, { status, lastError: message });
+    logEvent("task_prompt_failed", { taskId, status });
   }
 }
 

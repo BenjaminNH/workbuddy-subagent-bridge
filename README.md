@@ -21,9 +21,19 @@ WorkBuddy Subagent Bridge 是一个本地 MCP 桥接器，让主 Agent 通过 MC
 
 - Windows
 - Node.js 20 或更高版本
-- 已安装并登录 WorkBuddy / CodeBuddy
+- 已安装 WorkBuddy，且 WorkBuddy 内置的 CodeBuddy CLI 已登录
 
-当前验证环境：WorkBuddy 5.5.6、CodeBuddy CLI 2.137.1、Node.js 22.22.3。
+WorkBuddy GUI 的登录状态不会传递给独立启动的 CLI。首次使用前运行一次登录命令：
+
+~~~powershell
+workbuddy-subagent login
+~~~
+
+默认使用微信登录。也可用 `--method external`（Google/GitHub）、`--method iOA`（企业 iOA）或 `--method selfhosted`（企业域名）。浏览器未自动打开时，命令会打印登录 URL。
+
+登录成功后，Bridge 会把 access token 保存到 `%LOCALAPPDATA%\workbuddy-subagent-bridge\auth.json`，并通过 `CODEBUDDY_AUTH_TOKEN` 传给 WorkBuddy 子进程。WorkBuddy 5.11 的 CLI 自身凭据文件使用了桌面端密钥，独立进程无法解密，因此不能直接复用；该文件属于用户凭据，不要共享或提交。token 失效后重新执行 `login`。
+
+当前验证环境：WorkBuddy 5.11.3、CodeBuddy CLI 2.176.0、Node.js 24.22.1。已完成真实任务验证：`plan` 任务、`default` 权限审批（Write/Edit）、文件写入、`session_send` 修订和报告读取。
 
 ### 交由 Agent 安装
 
@@ -44,6 +54,8 @@ workbuddy-subagent doctor
 ~~~
 
 `doctor` 会检查 Node.js、npm、WorkBuddy、CodeBuddy CLI、ACP 连接和模型目录。开始使用前，请确认关键检查项均为 `ok`。
+
+`doctor` 会检查 Bridge 的凭据存储（`auth` 项）；该文件由 `workbuddy-subagent login` 生成。
 
 ### 从本地源码安装
 
@@ -85,6 +97,18 @@ workbuddy-subagent init --client codex --output .\workbuddy-mcp.json
 
 一个 MCP Bridge 可以管理多个独立任务。每个任务都有自己的 `taskId`、WorkBuddy session、工作目录、权限模式和报告。
 
+### 模型选择
+
+`workbuddy_models` 默认返回 WorkBuddy 当前 `cli` 模型选择器里的条目。WorkBuddy 5.11.3 当前只暴露 3 个分层模型：
+
+```text
+fast-model, balanced-model, deep-model
+```
+
+传 `all: true` 会合并缓存中的完整产品目录（当前实测 61 个，含 `deepseek-v4.1-flash`、`glm-5.4`、`kimi-k3.1-pro`、`glm-5.3` 等）。CLI 接受目录中的任意模型 ID，即使它不在当前选择器里；已实测把 `deepseek-v4.1-flash`、`glm-5.4`、`kimi-k3.1-pro` 直接传给 `workbuddy_session_start` 的 `modelId`，均返回 `MODEL_OK`。
+
+ACP `session/new` 只公布选择器子集；`_codebuddy.ai/models/refresh` 仅对 Web UI 客户端开放（stdio 返回 `web-ui-only`），所以 Bridge 从产品配置缓存读取完整目录。
+
 ## 权限模式
 
 权限模式在创建任务时指定，默认是 `plan`。主 Agent 应根据任务范围选择模式。
@@ -96,9 +120,10 @@ workbuddy-subagent init --client codex --output .\workbuddy-mcp.json
 | `acceptEdits` | 自动接受文件编辑，其他操作仍受限制 |
 | `auto` | 由 WorkBuddy 自动判断风险 |
 | `dontAsk` | 无法交互时拒绝需要询问的操作 |
-| `delegate` | 由主 Agent 管理权限请求 |
 | `bypassPermissions` | 跳过权限提示，风险较高 |
 | `fullAccess` | 跳过全部权限检查，包括危险命令，风险极高 |
+
+需要主 Agent 逐项审批时使用 `default`。不支持的权限模式会被拒绝，不会静默回退到其他模式。
 
 `bypassPermissions` 和 `fullAccess` 不会被默认使用，也不会被后续 `session_send` 自动提升。主 Agent 应在使用前确认工作目录和任务范围。
 
@@ -124,6 +149,9 @@ workbuddy-subagent init --client codex --output .\workbuddy-mcp.json
 - 日志只记录基础生命周期信息，不记录 prompt、结果正文、文件内容或凭据。
 - ACP 是多轮任务的主路径；CLI 只用于一次性任务或 ACP 启动前失败的兼容场景。
 - ACP prompt 已提交但结果不确定时，不会自动切换 CLI 重放。
+- WorkBuddy 5.11 不再写固定的 `acc-product-config-v3.json`。Bridge 会从 `~/.workbuddy/cache` 选择当前进程的 `acc-product-config-v3-<pid>-<uuid>.json`，并以 `CODEBUDDY_HOST=workbuddy-desktop` 启动 CLI；找不到时回退到 ACP `session/new` 的内置模型列表。
+- CodeBuddy CLI 仍未实现 `session/cancel`；取消任务时 Bridge 会终止该任务的 ACP 子进程，持久化 session 仍可在后续 `session_send` 时加载。
+- 如果 CodeBuddy CLI 未登录，ACP 会返回 `refusal`。Bridge 将任务标记为 `failed` 并返回原始错误，不会把空报告当作成功，也不会把它标成不可重放的 `uncertain`。
 - `completed` 和 `cancelled` 是任务状态标签；如果 WorkBuddy 仍支持加载 session，可以继续发送反馈。
 - 报告保存在当前 Bridge 进程内。Bridge 进程重启后的无缝任务恢复不属于当前 MVP 的保证范围。
 - 当前版本不提供远程公网 Agent 服务、A2A、多账号池、多供应商调度、自动 worktree、GUI 自动化或 OpenAI/Anthropic API 兼容层。

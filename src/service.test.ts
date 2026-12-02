@@ -43,6 +43,30 @@ input.on("line", (line) => {
   else if (request.id === 900) output({ jsonrpc: "2.0", id: 3, result: { content: [{ type: "text", text: "PERMISSION_OK" }] } });
 });`;
 
+const refusalCli = String.raw`import readline from "node:readline";
+const output = (value) => process.stdout.write(JSON.stringify(value) + "\n");
+const input = readline.createInterface({ input: process.stdin });
+input.on("line", (line) => {
+  const request = JSON.parse(line);
+  if (request.method === "initialize") output({ jsonrpc: "2.0", id: request.id, result: { protocolVersion: 1 } });
+  else if (request.method === "session/new") output({ jsonrpc: "2.0", id: request.id, result: { sessionId: "refusal-session" } });
+  else if (request.method === "session/load") output({ jsonrpc: "2.0", id: request.id, result: {} });
+  else if (request.method === "session/prompt") output({ jsonrpc: "2.0", id: request.id, result: { stopReason: "refusal", _meta: { "codebuddy.ai/errorMessage": JSON.stringify({ message: "Authentication required", data: { details: "Please use /login command to sign in" } }) } } });
+});`;
+
+const effortCli = String.raw`import readline from "node:readline";
+const output = (value) => process.stdout.write(JSON.stringify(value) + "\n");
+const input = readline.createInterface({ input: process.stdin });
+let effort = "unset";
+input.on("line", (line) => {
+  const request = JSON.parse(line);
+  if (request.method === "initialize") output({ jsonrpc: "2.0", id: request.id, result: { protocolVersion: 1 } });
+  else if (request.method === "session/new") output({ jsonrpc: "2.0", id: request.id, result: { sessionId: "effort-session" } });
+  else if (request.method === "session/load") output({ jsonrpc: "2.0", id: request.id, result: {} });
+  else if (request.method === "session/set_config_option") { effort = request.params.value; output({ jsonrpc: "2.0", id: request.id, result: { configOptions: [{ id: request.params.configId, currentValue: request.params.value }] } }); }
+  else if (request.method === "session/prompt") output({ jsonrpc: "2.0", id: request.id, result: { content: [{ type: "text", text: "EFFORT=" + effort }] } });
+});`;
+
 const catalogCli = String.raw`import readline from "node:readline";
 const output = (value) => process.stdout.write(JSON.stringify(value) + "\n");
 const input = readline.createInterface({ input: process.stdin });
@@ -52,13 +76,13 @@ input.on("line", (line) => {
   else if (request.method === "session/new") output({ jsonrpc: "2.0", id: request.id, result: { sessionId: "catalog-session", models: { availableModels: [{ modelId: "hy4-preview", name: "Hy4 preview", _meta: { credits: "0.29" } }] } } });
 });`;
 
-async function fixture(script = cli): Promise<{ service: BridgeService; directory: string }> {
+async function fixture(script = cli, productConfigPath: string | null = null): Promise<{ service: BridgeService; directory: string }> {
   const directory = await mkdtemp(join(tmpdir(), "workbuddy-service-"));
   const cliPath = join(directory, "fake-cli.mjs");
   await writeFile(cliPath, script, "utf8");
   const registry = new TaskRegistry(join(directory, "tasks.json"));
   await registry.load();
-  return { service: new BridgeService(registry, cliPath), directory };
+  return { service: new BridgeService(registry, cliPath, productConfigPath), directory };
 }
 
 describe("BridgeService", () => {
@@ -119,7 +143,7 @@ describe("BridgeService", () => {
   it("loads the persisted session when a new bridge instance sends feedback", async () => {
     const first = await fixture();
     const secondRegistry = new TaskRegistry(join(first.directory, "tasks.json"));
-    const second = new BridgeService(secondRegistry, join(first.directory, "fake-cli.mjs"));
+    const second = new BridgeService(secondRegistry, join(first.directory, "fake-cli.mjs"), null);
     let taskId = "";
     try {
       const started = await first.service.start({ cwd: first.directory, prompt: "initial", modelId: "hy4-preview", waitForCompletion: true });
@@ -168,6 +192,75 @@ describe("BridgeService", () => {
       const models = await service.listModels();
       expect(models[0]).toMatchObject({ modelId: "hy4-preview", source: "codebuddy-acp session/new" });
       expect(models[0].fetchedAt).toEqual(expect.any(String));
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("re-reads the WorkBuddy product catalog and uses its default model", async () => {
+    const { directory } = await fixture();
+    const configPath = join(directory, "acc-product-config-v3.json");
+    const cliPath = join(directory, "fake-cli.mjs");
+    const writeCatalog = async (defaultId: string, defaultName: string) => {
+      await writeFile(configPath, JSON.stringify({
+        authentication: { token: "secret-token" },
+        agents: [{ name: "cli", models: [defaultId, "other-model"] }, { name: "Explore", models: ["lite"] }],
+        models: [
+          { id: defaultId, name: defaultName, descriptionZh: "当前模型", credits: "x0.21", maxInputTokens: 300000, supportsImages: true, supportsReasoning: true, isDefault: true },
+          { id: "other-model", name: "其他", descriptionZh: "备选", credits: "x0.65", isDefault: false }
+        ]
+      }), "utf8");
+    };
+    try {
+      await writeCatalog("fast-model", "快速");
+      const registry = new TaskRegistry(join(directory, "live-tasks.json"));
+      await registry.load();
+      const service = new BridgeService(registry, cliPath, configPath);
+      const models = await service.listModels();
+      expect(models.map((model) => model.modelId)).toEqual(["fast-model", "other-model"]);
+      expect(models[0]).toMatchObject({ name: "快速", description: "当前模型", credits: "x0.21", isDefault: true, source: "workbuddy-product-config" });
+      expect(JSON.stringify(models)).not.toContain("secret-token");
+      await writeCatalog("glm-5.3", "GLM-5.3");
+      const refreshed = await service.listModels();
+      expect(refreshed[0]).toMatchObject({ modelId: "glm-5.3", name: "GLM-5.3", isDefault: true });
+      const started = await service.start({ cwd: directory, prompt: "run", waitForCompletion: true });
+      expect(started.task.modelId).toBe("glm-5.3");
+      expect(started.text).toBe("ACP_OK");
+      await service.close(started.task.taskId);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("BridgeService prompt refusals", () => {
+  it("marks a refused prompt as failed so it can be retried after login", async () => {
+    const { service, directory } = await fixture(refusalCli);
+    try {
+      await expect(service.start({ cwd: directory, prompt: "run", modelId: "auto", waitForCompletion: true })).rejects.toThrow(/Authentication required/);
+      const tasks = await service.listTasks();
+      expect(tasks[0]).toMatchObject({ status: "failed", sessionId: "refusal-session" });
+      expect(tasks[0].lastError).toMatch(/Authentication required/);
+      await expect(service.send({ taskId: tasks[0].taskId, message: "retry" })).rejects.toThrow(/Authentication required/);
+      expect((await service.status(tasks[0].taskId)).status).toBe("failed");
+      await service.close(tasks[0].taskId);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("BridgeService reasoning effort", () => {
+  it("applies thought_level on start and after session reload", async () => {
+    const { service, directory } = await fixture(effortCli);
+    try {
+      const result = await service.start({ cwd: directory, prompt: "run", modelId: "deepseek-v4.1-flash", reasoningEffort: "high", waitForCompletion: true });
+      expect(result.text).toBe("EFFORT=high");
+      expect(result.task.reasoningEffort).toBe("high");
+      await service.close(result.task.taskId);
+      const resumed = await service.send({ taskId: result.task.taskId, message: "again" });
+      expect(resumed.text).toBe("EFFORT=high");
+      await service.close(result.task.taskId);
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
