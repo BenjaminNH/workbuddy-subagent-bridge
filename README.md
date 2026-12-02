@@ -13,7 +13,7 @@ WorkBuddy Subagent Bridge 是一个本地 MCP 桥接器，让主 Agent 通过 MC
 - 在 WorkBuddy 请求修改文件或执行操作时，由主 Agent 审批权限。
 - 让同一 WorkBuddy 会话持续接收反馈，完成“分派—执行—验收—修订”流程。
 
-当前公开版本为 `0.1.0`，已在 Windows 上完成真实验证。
+当前公开版本为 `0.2.0`，已在 Windows 上完成真实验证。变更记录见 [CHANGELOG.md](https://github.com/BenjaminNH/workbuddy-subagent-bridge/blob/main/CHANGELOG.md)。
 
 ## 安装
 
@@ -63,7 +63,7 @@ workbuddy-subagent doctor
 npm install
 npm run build
 npm pack
-npm install -g .\workbuddy-subagent-bridge-0.1.0.tgz
+npm install -g .\workbuddy-subagent-bridge-0.2.0.tgz
 workbuddy-subagent doctor
 ~~~
 
@@ -99,15 +99,15 @@ workbuddy-subagent init --client codex --output .\workbuddy-mcp.json
 
 ### 模型选择
 
-`workbuddy_models` 默认返回 WorkBuddy 当前 `cli` 模型选择器里的条目。WorkBuddy 5.11.3 当前只暴露 3 个分层模型：
-
-```text
-fast-model, balanced-model, deep-model
-```
+`workbuddy_models` 默认返回 WorkBuddy 当前 `cli` 模型选择器里的条目，数量随 WorkBuddy 配置变化（本机实测 3–19 个；5.11 的分层目录为 `fast-model`、`balanced-model`、`deep-model`）。
 
 传 `all: true` 会合并缓存中的完整产品目录（当前实测 61 个，含 `deepseek-v4.1-flash`、`glm-5.4`、`kimi-k3.1-pro`、`glm-5.3` 等）。CLI 接受目录中的任意模型 ID，即使它不在当前选择器里；已实测把 `deepseek-v4.1-flash`、`glm-5.4`、`kimi-k3.1-pro` 直接传给 `workbuddy_session_start` 的 `modelId`，均返回 `MODEL_OK`。
 
 ACP `session/new` 只公布选择器子集；`_codebuddy.ai/models/refresh` 仅对 Web UI 客户端开放（stdio 返回 `web-ui-only`），所以 Bridge 从产品配置缓存读取完整目录。
+
+### 推理等级
+
+`workbuddy_session_start` 支持 `reasoningEffort`：`disabled`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`、`enabled`。Bridge 通过 ACP `session/set_config_option` 设置 `thought_level`，并在 `session_send` 重新加载会话后再次应用。已实测 `deepseek-v4.1-flash` + `high` 完成真实检索任务。
 
 ## 权限模式
 
@@ -139,7 +139,7 @@ ACP `session/new` 只公布选择器子集；`_codebuddy.ai/models/refresh` 仅�
 | `workbuddy_session_cancel` | 取消任务 |
 | `workbuddy_session_close` | 关闭本地会话进程 |
 | `workbuddy_status` | 列出任务及其状态 |
-| `workbuddy_models` | 查询模型目录、来源和更新时间 |
+| `workbuddy_models` | 查询模型目录；`all: true` 返回完整缓存目录 |
 | `workbuddy_doctor` | 检查本机运行环境 |
 
 ## 安全边界和当前限制
