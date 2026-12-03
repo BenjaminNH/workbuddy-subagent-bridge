@@ -40,7 +40,26 @@ jobs:
         run: |
           tag_version="${GITHUB_REF_NAME#v}"
           package_version="$(node -p "require('./package.json').version")"
-          test "$tag_version" = "$package_version"
+          if [ "$tag_version" != "$package_version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match package.json version $package_version. Bump package.json or retag the release before publishing."
+            exit 1
+          fi
+
+          if [ ! -f RELEASE_NOTES.md ]; then
+            echo "::error::RELEASE_NOTES.md is missing. Create it with $GITHUB_REF_NAME on the first line, followed by the release body."
+            exit 1
+          fi
+          release_title="$(sed -n '1p' RELEASE_NOTES.md)"
+          case "$release_title" in
+            "$GITHUB_REF_NAME"*)
+              echo "Release title: $release_title"
+              ;;
+            *)
+              echo "::error::RELEASE_NOTES.md first line must start with $GITHUB_REF_NAME, but it is: $release_title"
+              echo "Edit the first line to start with $GITHUB_REF_NAME (for example '$GITHUB_REF_NAME - <summary>'), then re-run the release."
+              exit 1
+              ;;
+          esac
 
       - name: Publish to npm
         run: npm publish --access public --provenance
@@ -48,4 +67,7 @@ jobs:
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes
+        run: |
+          release_title="$(sed -n '1p' RELEASE_NOTES.md)"
+          tail -n +2 RELEASE_NOTES.md > release-notes.md
+          gh release create "$GITHUB_REF_NAME" --title "$release_title" --notes-file release-notes.md

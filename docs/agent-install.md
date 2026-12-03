@@ -97,6 +97,20 @@ workbuddy-subagent init --client codex --output .\workbuddy-mcp.json
 
 验证任务不得修改项目文件。只有用户明确要求进行真实编辑测试时，才可以使用 `default`、`acceptEdits`、`bypassPermissions` 或 `fullAccess` 等更高权限模式。
 
+## 可选：接入 T3 Code
+
+如果用户还要在 T3 Code 中使用 WorkBuddy，在 MCP 配置完成后再执行：
+
+~~~powershell
+workbuddy-t3 login
+workbuddy-t3 doctor
+workbuddy-t3 install
+~~~
+
+`install` 会备份 T3 Code 设置，并把 WorkBuddy 注册为本地 ACP provider。不确定将写入什么时，先运行 `workbuddy-t3 install --dry-run`：它只打印设置路径、备份名和 provider 入口，不改动任何文件。完成后需要退出并重启 T3 Code。`workbuddy-t3 uninstall` 只移除 WorkBuddy provider。
+
+这一步不会影响现有 MCP 配置；T3 Code 的 provider 配置不是公开插件 API，T3 升级后先运行 `workbuddy-t3 doctor`。
+
 ## 权限处理原则
 
 权限由主 Agent 负责判断。子 Agent 发起权限请求时，执行 Agent 应先向主 Agent 返回请求的原始内容，由主 Agent 决定批准、拒绝或是否需要用户进一步确认。

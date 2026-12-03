@@ -3,8 +3,9 @@ import { constants } from "node:fs";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { defaultProductConfigPath, readLiveModelCatalog } from "./model-catalog.js";
+import { defaultCliPath } from "./cli-discovery.js";
 import { readStoredAuthToken } from "./auth-store.js";
 
 const execFileAsync = promisify(execFile);
@@ -20,11 +21,7 @@ export interface DoctorReport {
   auth: { ok: boolean; source?: "token-store"; error?: string };
 }
 
-export function defaultCliPath(): string {
-  if (process.env.WORKBUDDY_CLI_PATH) return process.env.WORKBUDDY_CLI_PATH;
-  const root = process.env.WORKBUDDY_HOME ?? "D:\\WorkBuddy";
-  return resolve(root, "resources", "app.asar.unpacked", "cli", "bin", "codebuddy");
-}
+export { defaultCliPath };
 
 export async function runDoctor(cliPath = defaultCliPath()): Promise<DoctorReport> {
   const workbuddyPath = process.env.WORKBUDDY_HOME ?? deriveWorkBuddyPath(cliPath);

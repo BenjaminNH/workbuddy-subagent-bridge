@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { chmod } from "node:fs/promises";
-import { join, resolve } from "node:path";
-import { atomicWriteJson, now } from "./utils.js";
+import { resolve } from "node:path";
+import { atomicWriteJson, now, userDataDir } from "./utils.js";
 
 export interface StoredAuth {
   version: 1;
@@ -20,8 +20,9 @@ const AUTH_FILE_NAME = "auth.json";
 export function authStorePath(env: NodeJS.ProcessEnv = process.env): string {
   const explicit = env.WORKBUDDY_SUBAGENT_AUTH_PATH?.trim();
   if (explicit) return resolve(explicit);
-  const base = env.LOCALAPPDATA ?? env.TEMP ?? process.cwd();
-  return resolve(base, "workbuddy-subagent-bridge", AUTH_FILE_NAME);
+  // T3 Code launches local agents with a filtered environment; LOCALAPPDATA can
+  // be missing there even though the bridge login wrote to the normal location.
+  return resolve(userDataDir(env), "workbuddy-subagent-bridge", AUTH_FILE_NAME);
 }
 
 export function readStoredAuthToken(env: NodeJS.ProcessEnv = process.env): string | undefined {

@@ -1,6 +1,9 @@
 # WorkBuddy Subagent Bridge
 
-WorkBuddy Subagent Bridge 是一个本地 MCP 桥接器，让主 Agent 通过 MCP 调用 WorkBuddy 执行任务。
+WorkBuddy Subagent Bridge 是一个本地 ACP/MCP 桥接器：
+
+- 让主 Agent 通过 MCP 调用 WorkBuddy 执行任务。
+- 把 WorkBuddy 注册为 T3 Code 的本地 ACP provider，在 T3 的模型选择器里直接使用。
 
 主 Agent 负责理解目标、拆解任务、审批权限和验收结果；WorkBuddy 负责具体执行。任务完成后，主 Agent 可以读取报告，并继续向同一会话发送修改意见。
 
@@ -12,8 +15,9 @@ WorkBuddy Subagent Bridge 是一个本地 MCP 桥接器，让主 Agent 通过 MC
 - 管理多个独立的 WorkBuddy 任务，并分别查询状态和报告。
 - 在 WorkBuddy 请求修改文件或执行操作时，由主 Agent 审批权限。
 - 让同一 WorkBuddy 会话持续接收反馈，完成“分派—执行—验收—修订”流程。
+- 在 T3 Code 中把 WorkBuddy 作为 provider 使用，保留模型选择、Thinking 和权限审批。
 
-当前公开版本为 `0.2.0`，已在 Windows 上完成真实验证。变更记录见 [CHANGELOG.md](https://github.com/BenjaminNH/workbuddy-subagent-bridge/blob/main/CHANGELOG.md)。
+当前版本为 `0.3.0`，已在 Windows 上完成真实验证。变更记录见 [CHANGELOG.md](https://github.com/BenjaminNH/workbuddy-subagent-bridge/blob/main/CHANGELOG.md)。
 
 ## 安装
 
@@ -21,7 +25,7 @@ WorkBuddy Subagent Bridge 是一个本地 MCP 桥接器，让主 Agent 通过 MC
 
 - Windows
 - Node.js 20 或更高版本
-- 已安装 WorkBuddy，且 WorkBuddy 内置的 CodeBuddy CLI 已登录
+- 已安装 WorkBuddy（首次使用按下方步骤登录）
 
 WorkBuddy GUI 的登录状态不会传递给独立启动的 CLI。首次使用前运行一次登录命令：
 
@@ -57,13 +61,15 @@ workbuddy-subagent doctor
 
 `doctor` 会检查 Bridge 的凭据存储（`auth` 项）；该文件由 `workbuddy-subagent login` 生成。
 
+如果要在 T3 Code 中使用，继续执行 `workbuddy-t3 login`、`workbuddy-t3 doctor` 和 `workbuddy-t3 install`，见下方“在 T3 Code 中使用”。
+
 ### 从本地源码安装
 
 ~~~powershell
 npm install
 npm run build
 npm pack
-npm install -g .\workbuddy-subagent-bridge-0.2.0.tgz
+npm install -g .\workbuddy-subagent-bridge-0.3.0.tgz
 workbuddy-subagent doctor
 ~~~
 
@@ -78,6 +84,60 @@ workbuddy-subagent init --client codex --output .\workbuddy-mcp.json
 `init` 只生成配置文件，不会自动修改 Codex 的全局配置。请将生成的 `workbuddy-subagent-bridge` 条目加入 Codex 的 MCP 配置，然后重启 Codex。
 
 如果目标文件已存在，`init` 默认拒绝覆盖；确认需要替换时，显式添加 `--force`。
+
+## 在 T3 Code 中使用
+
+0.3.0 起可以把 WorkBuddy 注册为 T3 Code 的本地 ACP provider，在 T3 的模型选择器里直接使用 WorkBuddy，而不是只作为 MCP 工具。
+
+前置条件：
+
+- Windows
+- T3 Code 0.1.x（当前验证 0.1.13 Beta）
+- WorkBuddy 已安装并已通过 `workbuddy-t3 login` 登录
+- Node.js 20 或更高版本
+
+安装并注册：
+
+~~~powershell
+npm install -g workbuddy-subagent-bridge
+workbuddy-t3 login
+workbuddy-t3 doctor
+workbuddy-t3 install
+~~~
+
+然后**退出并重启 T3 Code**。T3 的 provider 列表里会出现 `WorkBuddy`，可以选择模型、设置 Thinking 等级和权限模式；WorkBuddy 请求修改文件时，T3 会显示审批弹窗。
+
+常用命令：
+
+| 命令 | 用途 |
+| --- | --- |
+| `workbuddy-t3 login` | 登录 WorkBuddy 并保存 token |
+| `workbuddy-t3 doctor` | 检查 T3 设置、provider 入口、安装时写入的 CLI 与凭据路径，以及 token |
+| `workbuddy-t3 install` | 写入 T3 provider，并备份原设置 |
+| `workbuddy-t3 print-config` | 只打印 provider JSON，不写文件 |
+| `workbuddy-t3 uninstall` | 只移除 WorkBuddy provider |
+| `workbuddy-t3 models --all` | 列出 WorkBuddy 模型目录 |
+
+安装相关选项：
+
+- `--dry-run`（仅 `install`）：只打印将要写入的设置路径、备份和 provider 入口，不改动任何文件；
+- `--json`：以 JSON 输出结果（`install`、`uninstall`、`login`、`models`、`print-config`）；
+- `--t3-home <path>`（`install`、`uninstall`、`print-config`、`doctor`）：指定 T3 Code 主目录，默认取 `T3CODE_HOME` 或 `~/.t3`；
+- `--provider-dir <path>`（`install`、`print-config`）：指定复制 ACP 包装器的稳定目录；
+- `--no-copy`（`install`、`print-config`）：不复制包装器，直接指向已安装的 npm 包路径。
+
+`install` 会把 ACP 包装器复制到 `%LOCALAPPDATA%\workbuddy-t3\provider`，避免依赖 npm 缓存路径；T3 设置内容有变化时才写入，并在写入前备份为 `settings.json.workbuddy-t3.<时间戳>.bak`。安装目录下的 `startup.log` / `child.log` 记录诊断信息，其中的密码与 token 会被脱敏，单个文件超过 1 MiB 时轮转为 `.1`。
+
+`workbuddy-acp` 就是被复制的那份 ACP 包装器（`package.json` 中声明的 bin 与安装复制出的文件相同），只用于手动调试包装器本身。直接运行时旁边没有 `provider-config.json`，因此不会烘焙安装时记录的路径，而是依赖当前环境变量（`WORKBUDDY_CLI_PATH`、`WORKBUDDY_SUBAGENT_AUTH_PATH` 等）；诊断信息只输出到 stderr，不写日志文件。正常使用请走 `workbuddy-t3 install`，让 T3 Code 启动已注册的 provider。
+
+安装后建议按以下顺序验收：provider 列表出现 `WorkBuddy` → 发送 `Reply with exactly: T3_OK` → 创建文件触发权限弹窗 → 切换 Thinking 等级 → 重启 T3 后恢复线程。
+
+限制：
+
+- T3 Code 的本地 provider 配置不是公开插件 API；T3 升级后先运行 `workbuddy-t3 doctor`。
+- WorkBuddy 目前只有 Windows 版本。
+- WorkBuddy 不支持 `session/list` / `session/close`，T3 的个别会话管理按钮可能报错；聊天、权限审批和 `session/load` 恢复不受影响。
+- token 过期后重新执行 `workbuddy-t3 login`。
 
 ## 基本使用
 

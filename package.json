@@ -1,11 +1,12 @@
 {
   "name": "workbuddy-subagent-bridge",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": false,
-  "description": "Local ACP/MCP bridge for WorkBuddy and CodeBuddy sessions.",
+  "description": "Local ACP/MCP bridge for WorkBuddy and CodeBuddy, with a T3 Code provider.",
   "keywords": [
     "workbuddy",
     "codebuddy",
+    "t3-code",
     "mcp",
     "acp",
     "agent",
@@ -24,7 +25,9 @@
   "homepage": "https://github.com/BenjaminNH/workbuddy-subagent-bridge#readme",
   "type": "module",
   "bin": {
-    "workbuddy-subagent": "dist/cli.js"
+    "workbuddy-subagent": "dist/cli.js",
+    "workbuddy-t3": "dist/t3-cli.js",
+    "workbuddy-acp": "dist/acp-provider.js"
   },
   "files": [
     "dist",

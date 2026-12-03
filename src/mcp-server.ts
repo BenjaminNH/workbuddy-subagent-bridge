@@ -5,6 +5,7 @@ import { resolve } from "node:path";
 import { BridgeService } from "./service.js";
 import { TaskRegistry } from "./task-registry.js";
 import type { PermissionMode } from "./types.js";
+import { userDataDir } from "./utils.js";
 
 const reasoningEfforts = ["disabled", "minimal", "low", "medium", "high", "xhigh", "max", "enabled"];
 const permissionModes: PermissionMode[] = ["plan", "default", "acceptEdits", "auto", "dontAsk", "bypassPermissions", "fullAccess"];
@@ -107,8 +108,7 @@ function permissionRisk(mode: PermissionMode): { level: "normal" | "elevated" | 
 }
 
 function defaultStatePath(): string {
-  const base = process.env.LOCALAPPDATA ?? process.env.TEMP ?? process.cwd();
-  return resolve(base, "workbuddy-subagent-bridge", "tasks.json");
+  return resolve(userDataDir(), "workbuddy-subagent-bridge", "tasks.json");
 }
 
 function sanitizeSessionResult(value: unknown): unknown {
