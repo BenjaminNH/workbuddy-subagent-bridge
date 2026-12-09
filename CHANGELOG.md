@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.1 - 2026-12-09
+
+- Discover WorkBuddy's versioned CLI layout (`versions/<version>/resources/app.asar.unpacked/cli/bin/codebuddy`) as well as the legacy layout.
+- Recover the installation root from a stale explicit or recorded `cliPath`, so a WorkBuddy upgrade no longer leaves the T3 provider pointing at a removed executable.
+- Add `workbuddyHome` to provider config v2 and keep the recorded path as a hint rather than the sole authority.
+- Record the installing bridge version in provider config and make `workbuddy-t3 doctor` reject a copied wrapper from an older package.
+- Resolve the installed CLI from provider config in `workbuddy-t3 doctor`, reporting both configured and resolved paths.
+- Prefer the configured install root over an inherited `WORKBUDDY_HOME`, and handle WorkBuddy roots containing a directory named `resources`.
+- Add regression tests for versioned layouts, natural version ordering, incomplete versions, stale explicit paths, stale wrapper versions, and registry discovery.
+
 ## 0.3.0 - 2026-12-02
 
 - Add a local T3 Code ACP provider (`workbuddy-t3 install`).

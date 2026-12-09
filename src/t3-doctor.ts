@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { isAbsolute, dirname, join } from "node:path";
 import { readStoredAuthToken } from "./auth-store.js";
-import { defaultCliPath } from "./cli-discovery.js";
+import { resolveCliPath } from "./cli-discovery.js";
 import {
   readT3Settings,
   resolveT3Home,
@@ -11,7 +11,8 @@ import {
   T3_PROVIDER_ID,
   type T3Settings
 } from "./t3-settings.js";
-import type { ProviderConfig } from "./t3-install.js";
+import { providerConfigHints } from "./provider-config.js";
+import { bridgePackageVersion, type ProviderConfig } from "./t3-install.js";
 import { isRecord } from "./utils.js";
 
 export type T3DoctorCheckSource = "provider-config" | "environment";
@@ -30,9 +31,19 @@ export interface T3DoctorReport {
     configPath?: string;
     configStatus?: "loaded" | "missing" | "invalid" | "unavailable";
     configError?: string;
+    bridgeVersion?: string;
+    bridgeVersionOk?: boolean;
     error?: string;
   };
-  workbuddy: { ok: boolean; cliPath: string; source: T3DoctorCheckSource; error?: string };
+  workbuddy: {
+    ok: boolean;
+    cliPath: string;
+    configuredCliPath?: string;
+    source: T3DoctorCheckSource;
+    installRoot?: string;
+    version?: string;
+    error?: string;
+  };
   auth: { ok: boolean; source: T3DoctorCheckSource; error?: string };
 }
 
@@ -64,12 +75,18 @@ async function readProviderConfig(path: string): Promise<ProviderConfigRead> {
 export async function runT3Doctor(options: { t3Home?: string } = {}): Promise<T3DoctorReport> {
   const home = resolveT3Home(options.t3Home);
   const settingsPath = t3SettingsPath(home);
-  const environmentCliPath = defaultCliPath();
+  const environmentResolution = resolveCliPath();
   const report: T3DoctorReport = {
     ok: false,
     t3: { ok: false, home, settingsPath },
     provider: { ok: false, id: T3_PROVIDER_ID },
-    workbuddy: { ok: existsSync(environmentCliPath), cliPath: environmentCliPath, source: "environment" },
+    workbuddy: {
+      ok: environmentResolution.found,
+      cliPath: environmentResolution.path,
+      source: "environment",
+      installRoot: environmentResolution.installRoot,
+      version: environmentResolution.version
+    },
     auth: { ok: false, source: "environment" }
   };
   if (!report.workbuddy.ok) report.workbuddy.error = "WorkBuddy CLI not found; set WORKBUDDY_CLI_PATH.";
@@ -139,11 +156,44 @@ export async function runT3Doctor(options: { t3Home?: string } = {}): Promise<T3
     }
   }
   if (configuredPaths) {
+    // The wrapper is copied separately from npm. A config written by an older
+    // package means T3 still launches the old resolver even if paths look valid.
+    const currentBridgeVersion = bridgePackageVersion();
+    report.provider.bridgeVersion = configuredPaths.bridgeVersion;
+    report.provider.bridgeVersionOk = configuredPaths.bridgeVersion === currentBridgeVersion;
+    if (!configuredPaths.bridgeVersion) {
+      report.provider.ok = false;
+      report.provider.error = "Provider wrapper version is missing; run `workbuddy-t3 install` to update the copied wrapper.";
+    } else if (!report.provider.bridgeVersionOk) {
+      report.provider.ok = false;
+      report.provider.error = `Provider wrapper was installed by ${configuredPaths.bridgeVersion}; run \`workbuddy-t3 install\` to update it to ${currentBridgeVersion}.`;
+    }
     // The wrapper loads provider-config.json and overrides its own environment,
-    // so health must reflect the baked paths rather than the caller's env.
-    const cliPath = configuredPaths.cliPath;
-    report.workbuddy = { ok: existsSync(cliPath), cliPath, source: "provider-config" };
-    if (!report.workbuddy.ok) report.workbuddy.error = `WorkBuddy CLI not found at ${cliPath}.`;
+    // so health must reflect the baked paths rather than the caller's env. The
+    // recorded cliPath is only a hint: WorkBuddy upgrades may have moved the
+    // executable under workbuddyHome/versions/<version>.
+    const configEnv: NodeJS.ProcessEnv = { ...process.env };
+    delete configEnv.WORKBUDDY_CLI_PATH;
+    delete configEnv.CODEBUDDY_CLI_PATH;
+    delete configEnv.WORKBUDDY_CONFIG_CLI_PATH;
+    delete configEnv.WORKBUDDY_HOME;
+    const resolution = resolveCliPath({
+      env: configEnv,
+      hints: providerConfigHints(configuredPaths),
+      registryRoots: () => []
+    });
+    report.workbuddy = {
+      ok: resolution.found,
+      cliPath: resolution.path,
+      configuredCliPath: configuredPaths.cliPath,
+      source: "provider-config",
+      installRoot: resolution.installRoot,
+      version: resolution.version
+    };
+    if (!report.workbuddy.ok) {
+      const checked = resolution.attempts.slice(-8).map((path) => `  - ${path}`).join("\n");
+      report.workbuddy.error = `WorkBuddy CLI not found for the installed provider.${checked ? ` Checked:\n${checked}` : ""}`;
+    }
     report.auth = readStoredAuthToken({ WORKBUDDY_SUBAGENT_AUTH_PATH: configuredPaths.authPath })
       ? { ok: true, source: "provider-config" }
       : { ok: false, source: "provider-config", error: "Run workbuddy-t3 login first." };

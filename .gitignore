@@ -1,5 +1,6 @@
 # Local planning notes and temporary design records
 docs/_local/*
+/AGENTS.md
 
 # Dependencies and generated package output
 node_modules/

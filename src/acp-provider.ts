@@ -5,10 +5,10 @@ import { createInterface } from "node:readline";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { codebuddyChildEnv } from "./acp-client.js";
-import { defaultCliPath } from "./cli-discovery.js";
+import { resolveCliPath } from "./cli-discovery.js";
 import { defaultProductConfigPath } from "./model-catalog.js";
 import { isAcpWireMessage } from "./acp-wire.js";
-import { applyProviderConfig } from "./provider-config.js";
+import { applyProviderConfig, providerConfigHints } from "./provider-config.js";
 
 // T3 Code launches this file with Node and speaks ACP over stdio. Keep stdout
 // reserved for JSON-RPC; diagnostics go to stderr.
@@ -149,18 +149,28 @@ function createRotatingLog(path: string): RotatingLog {
   };
 }
 
-const cliPath = defaultCliPath();
+const resolution = resolveCliPath({ hints: providerConfigHints(providerConfig) });
+const cliPath = resolution.path;
 const startupRecord = `${JSON.stringify({
   at: new Date().toISOString(),
   cwd: process.cwd(),
   argv: process.argv.slice(2),
-  cliPath
+  cliPath,
+  cliSource: resolution.source,
+  cliFound: resolution.found,
+  installRoot: resolution.installRoot,
+  version: resolution.version,
+  attempts: resolution.attempts.slice(-12)
 })}\n`;
 if (installed) appendLogSync(join(providerDir, "startup.log"), startupRecord);
 else process.stderr.write(startupRecord);
 
-if (!existsSync(cliPath)) {
-  process.stderr.write(`WorkBuddy CLI not found at ${cliPath}. Set WORKBUDDY_CLI_PATH or install WorkBuddy.\n`);
+if (!resolution.found) {
+  const checked = resolution.attempts.slice(-12).map((path) => `  - ${path}`).join("\n");
+  process.stderr.write(
+    `WorkBuddy CLI not found.\n${checked ? `Checked:\n${checked}\n` : ""}`
+      + "Set WORKBUDDY_CLI_PATH, set WORKBUDDY_HOME, or run `workbuddy-t3 doctor`.\n"
+  );
   process.exit(1);
 }
 // Reading the token here doubles as the login check; codebuddyChildEnv does the

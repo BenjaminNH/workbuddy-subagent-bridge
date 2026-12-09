@@ -1,9 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { applyProviderConfig, type ProviderConfig } from "./provider-config.js";
+import { applyProviderConfig, providerConfigHints, type ProviderConfig } from "./provider-config.js";
 
 const CONFIG: ProviderConfig = {
-  version: 1,
-  cliPath: "D:\\WorkBuddy\\cli.js",
+  version: 2,
+  cliPath: "D:\\WorkBuddy\\versions\\5.12.3\\resources\\app.asar.unpacked\\cli\\bin\\codebuddy",
+  workbuddyHome: "D:\\WorkBuddy",
   authPath: "D:\\auth\\auth.json",
   workbuddyDataDir: "D:\\data\\workbuddy",
   homeDir: "D:\\home",
@@ -17,7 +18,9 @@ describe("provider config env injection", () => {
 
     applyProviderConfig(CONFIG, env);
 
-    expect(env.WORKBUDDY_CLI_PATH).toBe(CONFIG.cliPath);
+    expect(env.WORKBUDDY_CONFIG_CLI_PATH).toBe(CONFIG.cliPath);
+    expect(env.WORKBUDDY_HOME).toBe(CONFIG.workbuddyHome);
+    expect(env.WORKBUDDY_CLI_PATH).toBeUndefined();
     expect(env.WORKBUDDY_SUBAGENT_AUTH_PATH).toBe(CONFIG.authPath);
     expect(env.WORKBUDDY_DATA_DIR).toBe(CONFIG.workbuddyDataDir);
     expect(env.USERPROFILE).toBe(CONFIG.homeDir);
@@ -34,6 +37,7 @@ describe("provider config env injection", () => {
     applyProviderConfig({
       version: 1,
       cliPath: "",
+      workbuddyHome: 42,
       authPath: 42,
       workbuddyDataDir: null,
       homeDir: "   ",
@@ -43,18 +47,22 @@ describe("provider config env injection", () => {
 
     expect(env.WORKBUDDY_CLI_PATH).toBe("D:\\inherited\\cli.js");
     expect(env.USERPROFILE).toBe("D:\\inherited\\home");
+    expect(env.WORKBUDDY_CONFIG_CLI_PATH).toBeUndefined();
+    expect(env.WORKBUDDY_HOME).toBeUndefined();
     expect(env.WORKBUDDY_SUBAGENT_AUTH_PATH).toBeUndefined();
     expect(env.WORKBUDDY_DATA_DIR).toBeUndefined();
     expect(env.LOCALAPPDATA).toBeUndefined();
     expect(env.APPDATA).toBeUndefined();
   });
 
-  it("overrides an inherited value when the config has a real one", () => {
+  it("keeps an explicit user CLI path while exposing the config path as a hint", () => {
     const env: NodeJS.ProcessEnv = { WORKBUDDY_CLI_PATH: "D:\\inherited\\cli.js" };
 
-    applyProviderConfig({ cliPath: CONFIG.cliPath }, env);
+    applyProviderConfig({ cliPath: CONFIG.cliPath, workbuddyHome: CONFIG.workbuddyHome }, env);
 
-    expect(env.WORKBUDDY_CLI_PATH).toBe(CONFIG.cliPath);
+    expect(env.WORKBUDDY_CLI_PATH).toBe("D:\\inherited\\cli.js");
+    expect(env.WORKBUDDY_CONFIG_CLI_PATH).toBe(CONFIG.cliPath);
+    expect(env.WORKBUDDY_HOME).toBe(CONFIG.workbuddyHome);
   });
 
   it("clears ACC_PRODUCT_CONFIG_PATH even without a usable config", () => {
@@ -65,5 +73,16 @@ describe("provider config env injection", () => {
 
       expect(env.ACC_PRODUCT_CONFIG_PATH).toBeUndefined();
     }
+  });
+});
+
+describe("providerConfigHints", () => {
+  it("extracts only string CLI hints", () => {
+    expect(providerConfigHints(CONFIG)).toEqual({
+      cliPath: CONFIG.cliPath,
+      workbuddyHome: CONFIG.workbuddyHome
+    });
+    expect(providerConfigHints({ cliPath: "", workbuddyHome: 42 })).toEqual({});
+    expect(providerConfigHints(null)).toEqual({});
   });
 });

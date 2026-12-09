@@ -17,7 +17,7 @@ WorkBuddy Subagent Bridge 是一个本地 ACP/MCP 桥接器：
 - 让同一 WorkBuddy 会话持续接收反馈，完成“分派—执行—验收—修订”流程。
 - 在 T3 Code 中把 WorkBuddy 作为 provider 使用，保留模型选择、Thinking 和权限审批。
 
-当前版本为 `0.3.0`，已在 Windows 上完成真实验证。变更记录见 [CHANGELOG.md](https://github.com/BenjaminNH/workbuddy-subagent-bridge/blob/main/CHANGELOG.md)。
+当前版本为 `0.3.1`，已在 Windows 上完成真实验证。变更记录见 [CHANGELOG.md](https://github.com/BenjaminNH/workbuddy-subagent-bridge/blob/main/CHANGELOG.md)。
 
 ## 安装
 
@@ -37,7 +37,7 @@ workbuddy-subagent login
 
 登录成功后，Bridge 会把 access token 保存到 `%LOCALAPPDATA%\workbuddy-subagent-bridge\auth.json`，并通过 `CODEBUDDY_AUTH_TOKEN` 传给 WorkBuddy 子进程。WorkBuddy 5.11 的 CLI 自身凭据文件使用了桌面端密钥，独立进程无法解密，因此不能直接复用；该文件属于用户凭据，不要共享或提交。token 失效后重新执行 `login`。
 
-当前验证环境：WorkBuddy 5.11.3、CodeBuddy CLI 2.176.0、Node.js 24.22.1。已完成真实任务验证：`plan` 任务、`default` 权限审批（Write/Edit）、文件写入、`session_send` 修订和报告读取。
+当前验证环境：WorkBuddy 5.12.3、CodeBuddy CLI 2.181.0、Node.js 24.22.1。已完成真实任务验证：`plan` 任务、`default` 权限审批（Write/Edit）、文件写入、`session_send` 修订和报告读取；并验证了 WorkBuddy 版本化 CLI 目录与 ACP 握手。
 
 ### 交由 Agent 安装
 
@@ -69,7 +69,7 @@ workbuddy-subagent doctor
 npm install
 npm run build
 npm pack
-npm install -g .\workbuddy-subagent-bridge-0.3.0.tgz
+npm install -g .\workbuddy-subagent-bridge-0.3.1.tgz
 workbuddy-subagent doctor
 ~~~
 
@@ -105,6 +105,8 @@ workbuddy-t3 doctor
 workbuddy-t3 install
 ~~~
 
+如果 npm 包已经升级，仍需重新运行 `workbuddy-t3 install`：T3 Code 启动的是复制到 `%LOCALAPPDATA%\workbuddy-t3\provider` 的包装器，只执行 `npm install` 不会更新它。
+
 然后**退出并重启 T3 Code**。T3 的 provider 列表里会出现 `WorkBuddy`，可以选择模型、设置 Thinking 等级和权限模式；WorkBuddy 请求修改文件时，T3 会显示审批弹窗。
 
 常用命令：
@@ -112,7 +114,7 @@ workbuddy-t3 install
 | 命令 | 用途 |
 | --- | --- |
 | `workbuddy-t3 login` | 登录 WorkBuddy 并保存 token |
-| `workbuddy-t3 doctor` | 检查 T3 设置、provider 入口、安装时写入的 CLI 与凭据路径，以及 token |
+| `workbuddy-t3 doctor` | 检查 T3 设置、provider 入口、安装时写入的 CLI 与凭据路径，以及 token；会同时显示配置路径、解析出的可用 CLI 和已安装包装器版本 |
 | `workbuddy-t3 install` | 写入 T3 provider，并备份原设置 |
 | `workbuddy-t3 print-config` | 只打印 provider JSON，不写文件 |
 | `workbuddy-t3 uninstall` | 只移除 WorkBuddy provider |

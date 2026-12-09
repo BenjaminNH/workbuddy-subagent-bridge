@@ -5,8 +5,8 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { authStorePath, readStoredAuthToken } from "./auth-store.js";
-import { defaultCliPath } from "./cli-discovery.js";
-import type { ProviderConfig } from "./provider-config.js";
+import { resolveCliPath } from "./cli-discovery.js";
+import { providerConfigHints, type ProviderConfig, type ProviderConfigHints } from "./provider-config.js";
 import {
   buildProviderEntry,
   installT3Provider,
@@ -32,6 +32,7 @@ export interface T3InstallPlan {
   sourceDist: string;
   providerDistDir: string;
   cliPath: string;
+  workbuddyHome?: string;
   commandPath: string;
   commandArgs: string[];
   copyProvider: boolean;
@@ -52,14 +53,25 @@ function packageDistDir(): string {
   return dirname(fileURLToPath(import.meta.url));
 }
 
-function installedCliPath(providerDir: string): string | undefined {
+export function bridgePackageVersion(): string {
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(resolve(packageDistDir(), "..", "package.json"), "utf8"));
+    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const version = (parsed as Record<string, unknown>).version;
+      if (typeof version === "string" && version.trim()) return version;
+    }
+  } catch {
+    // The installed package always has package.json; a missing one is not fatal.
+  }
+  return "unknown";
+}
+
+function installedCliHints(providerDir: string): ProviderConfigHints {
   try {
     const parsed: unknown = JSON.parse(readFileSync(join(providerDir, "provider-config.json"), "utf8"));
-    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
-    const cliPath = (parsed as Record<string, unknown>).cliPath;
-    return typeof cliPath === "string" && cliPath.trim() && existsSync(cliPath) ? cliPath : undefined;
+    return providerConfigHints(parsed);
   } catch {
-    return undefined;
+    return {};
   }
 }
 
@@ -71,13 +83,17 @@ export function planT3Install(options: T3InstallOptions = {}): T3InstallPlan {
   }
   const providerDir = resolve(options.providerDir?.trim() || defaultProviderDir());
   // A portable WorkBuddy install can live outside Program Files. Reinstalling
-  // should keep using the path recorded by the previous install instead of
-  // falling back to a default location that does not exist.
-  const discoveredCliPath = defaultCliPath();
-  const cliPath = existsSync(discoveredCliPath) ? discoveredCliPath : installedCliPath(providerDir) ?? discoveredCliPath;
-  if (!existsSync(cliPath)) {
-    throw new Error(`WorkBuddy CLI not found at ${cliPath}. Set WORKBUDDY_CLI_PATH or install WorkBuddy.`);
+  // must use the old config as a hint, then rescan its installation root: a
+  // WorkBuddy upgrade may remove the recorded legacy CLI path.
+  const hints = installedCliHints(providerDir);
+  const resolution = resolveCliPath({ hints });
+  if (!resolution.found) {
+    const checked = resolution.attempts.length
+      ? `\nChecked:\n${resolution.attempts.map((path) => `  - ${path}`).join("\n")}`
+      : "";
+    throw new Error(`WorkBuddy CLI not found.${checked}\nSet WORKBUDDY_CLI_PATH or install WorkBuddy.`);
   }
+  const cliPath = resolution.path;
   if (!readStoredAuthToken()) {
     throw new Error("WorkBuddy is not logged in. Run `workbuddy-t3 login` first.");
   }
@@ -91,6 +107,7 @@ export function planT3Install(options: T3InstallOptions = {}): T3InstallPlan {
     sourceDist,
     providerDistDir,
     cliPath,
+    workbuddyHome: resolution.installRoot,
     commandPath: process.execPath,
     commandArgs: [join(providerDistDir, "acp-provider.js")],
     copyProvider
@@ -106,8 +123,10 @@ async function writeProviderConfig(
 ): Promise<void> {
   const homeDir = homedir();
   const config: ProviderConfig = {
-    version: 1,
+    version: 2,
     cliPath: plan.cliPath,
+    ...(plan.workbuddyHome ? { workbuddyHome: plan.workbuddyHome } : {}),
+    bridgeVersion: bridgePackageVersion(),
     authPath: authStorePath(env),
     workbuddyDataDir: env.WORKBUDDY_DATA_DIR?.trim() || join(homeDir, ".workbuddy"),
     homeDir,

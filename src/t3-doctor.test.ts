@@ -1,8 +1,9 @@
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { runT3Doctor } from "./t3-doctor.js";
+import { bridgePackageVersion } from "./t3-install.js";
 
 interface EnvSnapshot {
   WORKBUDDY_CLI_PATH?: string;
@@ -54,10 +55,12 @@ async function writeSettings(t3Home: string, wrapperPath: string): Promise<void>
   }), "utf8");
 }
 
-async function writeProviderConfig(providerDir: string, cliPath: string, authPath: string): Promise<void> {
+async function writeProviderConfig(providerDir: string, cliPath: string, authPath: string, workbuddyHome?: string, bridgeVersion = bridgePackageVersion()): Promise<void> {
   await writeFile(join(providerDir, "provider-config.json"), JSON.stringify({
-    version: 1,
+    version: workbuddyHome ? 2 : 1,
     cliPath,
+    ...(workbuddyHome ? { workbuddyHome } : {}),
+    bridgeVersion,
     authPath,
     workbuddyDataDir: join(providerDir, "data"),
     homeDir: providerDir,
@@ -90,6 +93,68 @@ describe("T3 doctor", () => {
       expect(report.workbuddy.cliPath).toBe(configuredCli);
       expect(report.workbuddy.ok).toBe(false);
       expect(report.auth.ok).toBe(true);
+      expect(report.ok).toBe(false);
+    } finally {
+      restoreEnv(snapshot);
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves a versioned CLI from a stale provider config", async () => {
+    const root = await mkdtemp(join(tmpdir(), "workbuddy-t3-doctor-"));
+    const snapshot = snapshotEnv();
+    try {
+      const t3Home = join(root, "t3");
+      const providerDir = join(root, "provider");
+      const installRoot = join(root, "WorkBuddy");
+      const versionedCli = join(installRoot, "versions", "5.12.3", "resources", "app.asar.unpacked", "cli", "bin", "codebuddy");
+      const wrapperPath = await writeWrapper(providerDir);
+      await writeSettings(t3Home, wrapperPath);
+      await mkdir(dirname(versionedCli), { recursive: true });
+      await writeFile(versionedCli, "// fake cli\n", "utf8");
+      const validAuth = join(root, "auth.json");
+      await writeAuth(validAuth);
+      const staleCli = join(installRoot, "resources", "app.asar.unpacked", "cli", "bin", "codebuddy");
+      await writeProviderConfig(providerDir, staleCli, validAuth, installRoot);
+      delete process.env.WORKBUDDY_CLI_PATH;
+      process.env.WORKBUDDY_SUBAGENT_AUTH_PATH = validAuth;
+
+      const report = await runT3Doctor({ t3Home });
+
+      expect(report.workbuddy.ok).toBe(true);
+      expect(report.workbuddy.cliPath).toBe(versionedCli);
+      expect(report.workbuddy.configuredCliPath).toBe(staleCli);
+      expect(report.workbuddy.source).toBe("provider-config");
+      expect(report.workbuddy.version).toBe("5.12.3");
+      expect(report.ok).toBe(true);
+    } finally {
+      restoreEnv(snapshot);
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a provider config from an older bridge package", async () => {
+    const root = await mkdtemp(join(tmpdir(), "workbuddy-t3-doctor-"));
+    const snapshot = snapshotEnv();
+    try {
+      const t3Home = join(root, "t3");
+      const providerDir = join(root, "provider");
+      const wrapperPath = await writeWrapper(providerDir);
+      await writeSettings(t3Home, wrapperPath);
+      const validCli = join(root, "codebuddy");
+      const validAuth = join(root, "auth.json");
+      await writeFile(validCli, "// fake cli\n", "utf8");
+      await writeAuth(validAuth);
+      await writeProviderConfig(providerDir, validCli, validAuth, undefined, "0.0.0");
+      process.env.WORKBUDDY_CLI_PATH = validCli;
+      process.env.WORKBUDDY_SUBAGENT_AUTH_PATH = validAuth;
+
+      const report = await runT3Doctor({ t3Home });
+
+      expect(report.provider.ok).toBe(false);
+      expect(report.provider.bridgeVersion).toBe("0.0.0");
+      expect(report.provider.bridgeVersionOk).toBe(false);
+      expect(report.provider.error).toContain("workbuddy-t3 install");
       expect(report.ok).toBe(false);
     } finally {
       restoreEnv(snapshot);

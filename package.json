@@ -1,6 +1,6 @@
 {
   "name": "workbuddy-subagent-bridge",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": false,
   "description": "Local ACP/MCP bridge for WorkBuddy and CodeBuddy, with a T3 Code provider.",
   "keywords": [

@@ -5,7 +5,7 @@ import { promisify } from "node:util";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { defaultProductConfigPath, readLiveModelCatalog } from "./model-catalog.js";
-import { defaultCliPath } from "./cli-discovery.js";
+import { defaultCliPath, workbuddyHomeFromCliPath } from "./cli-discovery.js";
 import { readStoredAuthToken } from "./auth-store.js";
 
 const execFileAsync = promisify(execFile);
@@ -102,6 +102,8 @@ export async function runDoctor(cliPath = defaultCliPath()): Promise<DoctorRepor
 }
 
 function deriveWorkBuddyPath(cliPath: string): string {
+  const fromCli = workbuddyHomeFromCliPath(cliPath);
+  if (fromCli) return fromCli;
   let current = cliPath;
   for (let index = 0; index < 5; index += 1) current = dirname(current);
   return current;
