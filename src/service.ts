@@ -5,25 +5,70 @@ import { AcpClient, PromptRefusedError, codebuddyChildEnv, extractUpdateText, ty
 import { defaultCliPath } from "./doctor.js";
 import { logEvent } from "./logger.js";
 import { defaultCatalogModelId, defaultProductConfigPath, readFullModelCatalog, readLiveModelCatalog } from "./model-catalog.js";
+import {
+  DEFAULT_TRACE_LIMIT,
+  MAX_MEMORY_TRACE_EVENTS,
+  MAX_SUMMARY_LENGTH,
+  MAX_TRACE_LIMIT,
+  buildProgressSummary,
+  buildReportTraceSummary,
+  computeCacheHitRate,
+  computeElapsedMs,
+  emptyTraceUsage,
+  extractTouchedFilePath,
+  mergeTraceSnapshots,
+  readSessionTraceFromDisk,
+  redactAndTruncate,
+  resolveModelPricing,
+  summarizeToolInput,
+  type ParsedSessionTrace
+} from "./session-trace.js";
 import { TaskRegistry } from "./task-registry.js";
 import { newTaskId, now } from "./utils.js";
-import type { ModelInfo, PermissionMode, PermissionRequestRecord, SessionMessageInput, SessionResult, SessionStartInput, TaskRecord } from "./types.js";
-import { isRecord } from "./utils.js";
+import type {
+  ModelInfo,
+  PermissionMode,
+  PermissionRequestRecord,
+  ProgressSummary,
+  ReportTraceSummary,
+  SessionMessageInput,
+  SessionResult,
+  SessionStartInput,
+  SessionTraceOptions,
+  SessionTraceResult,
+  TaskRecord,
+  TraceEvent,
+  TraceUsage
+} from "./types.js";
+import { isRecord, textFromContent } from "./utils.js";
 
 const execFileAsync = promisify(execFile);
 // Used only when the WorkBuddy product cache is missing. That cache is the GUI list.
 const LOCAL_TEST_MODEL_PRIORITY = ["auto", "glm-5v-turbo"];
+
+interface RuntimeTraceBuffer {
+  events: TraceEvent[];
+  callStartTimes: Map<string, number>;
+  callToolNames: Map<string, string>;
+  filesTouched: Set<string>;
+  usage: TraceUsage;
+  lastEventMs: number | null;
+  pendingAssistantText: string;
+  pendingAssistantTsMs: number | null;
+}
 
 export class BridgeService {
   private readonly clients = new Map<string, AcpClient>();
   private readonly permissionWaiters = new Map<string, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
   private readonly taskQueues = new Map<string, Promise<void>>();
   private readonly reports = new Map<string, { text: string; updates: unknown[] }>();
+  private readonly runtimeTraces = new Map<string, RuntimeTraceBuffer>();
 
   constructor(
     private readonly registry: TaskRegistry,
     private readonly cliPath = defaultCliPath(),
-    private readonly productConfigPath: string | null = defaultProductConfigPath()
+    private readonly productConfigPath: string | null = defaultProductConfigPath(),
+    private readonly sessionProjectRoots?: readonly string[]
   ) {}
 
   async start(input: SessionStartInput): Promise<SessionResult> {
@@ -60,6 +105,7 @@ export class BridgeService {
             modelId: candidate,
             productConfigPath: this.productConfigPath,
             onServerRequest: (request) => this.handleServerRequest(task.taskId, request),
+            onSessionUpdate: (update) => this.recordSessionUpdate(task.taskId, update),
             onExit: (error) => this.handleClientExit(task.taskId, error)
           });
           const session = await client.newSession();
@@ -121,6 +167,7 @@ export class BridgeService {
           modelId: task.modelId,
           productConfigPath: this.productConfigPath,
           onServerRequest: (request) => this.handleServerRequest(task.taskId, request),
+          onSessionUpdate: (update) => this.recordSessionUpdate(task.taskId, update),
           onExit: (error) => this.handleClientExit(task.taskId, error)
         });
         try {
@@ -142,6 +189,53 @@ export class BridgeService {
 
   async status(taskId: string): Promise<TaskRecord> {
     return this.requireTask(taskId);
+  }
+
+  async statusSummary(taskId: string): Promise<{
+    task: TaskRecord;
+    reportAvailable: boolean;
+    progressSummary: ProgressSummary;
+    usageSummary: TraceUsage;
+  }> {
+    const task = await this.requireTask(taskId);
+    const merged = await this.mergedTraceForTask(task);
+    return {
+      task,
+      reportAvailable: this.hasReport(taskId),
+      progressSummary: buildProgressSummary(task, merged),
+      usageSummary: merged.usage
+    };
+  }
+
+  async reportTraceSummary(taskId: string): Promise<ReportTraceSummary> {
+    const task = await this.requireTask(taskId);
+    const merged = await this.mergedTraceForTask(task);
+    return buildReportTraceSummary(task, merged);
+  }
+
+  async trace(taskId: string, options: SessionTraceOptions = {}): Promise<SessionTraceResult> {
+    const task = await this.requireTask(taskId);
+    const merged = await this.mergedTraceForTask(task);
+    const includeText = options.includeText === true;
+    const rawLimit = typeof options.limit === "number" && Number.isFinite(options.limit)
+      ? Math.floor(options.limit)
+      : DEFAULT_TRACE_LIMIT;
+    const limit = Math.min(MAX_TRACE_LIMIT, Math.max(1, rawLimit));
+    const filtered = includeText
+      ? merged.events
+      : merged.events.filter((event) => event.type !== "assistant_text");
+    const modelPricing = await resolveModelPricing(task.modelId, this.productConfigPath);
+    return {
+      taskId: task.taskId,
+      sessionId: task.sessionId ?? null,
+      status: task.status,
+      ...(task.modelId ? { modelId: task.modelId } : {}),
+      elapsedMs: computeElapsedMs(task),
+      filesTouched: merged.filesTouched,
+      usage: merged.usage,
+      modelPricing,
+      events: filtered.slice(-limit)
+    };
   }
 
   hasReport(taskId: string): boolean {
@@ -237,6 +331,7 @@ export class BridgeService {
     try {
       response = await client.prompt(task.sessionId!, message);
     } catch (error) {
+      this.flushAssistantText(task.taskId);
       // A refusal is deterministic: the prompt never ran, so it must not be
       // replayed and must not leave the task looking successfully reviewed.
       if (error instanceof PromptRefusedError) {
@@ -244,6 +339,7 @@ export class BridgeService {
       }
       throw error;
     }
+    this.flushAssistantText(task.taskId);
     const text = response.text || extractUpdateText(response.updates);
     const current = await this.registry.get(task.taskId);
     if (current?.status !== "cancelled" && current?.status !== "completed") {
@@ -251,6 +347,217 @@ export class BridgeService {
       logEvent("task_prompt_completed", { taskId: task.taskId, status: "awaiting_review" });
     }
     return { task: (await this.registry.get(task.taskId))!, text, updates: response.updates };
+  }
+
+  private async mergedTraceForTask(task: TaskRecord): Promise<ParsedSessionTrace> {
+    const disk = await readSessionTraceFromDisk(task.sessionId, { projectRoots: this.sessionProjectRoots });
+    const memory = this.snapshotMemoryTrace(task.taskId);
+    return mergeTraceSnapshots(memory, disk);
+  }
+
+  private getOrCreateRuntimeTrace(taskId: string): RuntimeTraceBuffer {
+    let buffer = this.runtimeTraces.get(taskId);
+    if (!buffer) {
+      buffer = {
+        events: [],
+        callStartTimes: new Map(),
+        callToolNames: new Map(),
+        filesTouched: new Set(),
+        usage: emptyTraceUsage(),
+        lastEventMs: null,
+        pendingAssistantText: "",
+        pendingAssistantTsMs: null
+      };
+      this.runtimeTraces.set(taskId, buffer);
+    }
+    return buffer;
+  }
+
+  private pushMemoryEvent(buffer: RuntimeTraceBuffer, event: TraceEvent): void {
+    buffer.events.push(event);
+    if (buffer.events.length > MAX_MEMORY_TRACE_EVENTS) {
+      buffer.events.splice(0, buffer.events.length - MAX_MEMORY_TRACE_EVENTS);
+    }
+  }
+
+  private flushAssistantText(taskId: string): void {
+    const buffer = this.runtimeTraces.get(taskId);
+    if (!buffer || !buffer.pendingAssistantText.trim()) return;
+    const timestamp = new Date(buffer.pendingAssistantTsMs ?? Date.now()).toISOString();
+    this.pushMemoryEvent(buffer, {
+      timestamp,
+      type: "assistant_text",
+      summary: redactAndTruncate(buffer.pendingAssistantText),
+      source: "memory"
+    });
+    buffer.pendingAssistantText = "";
+    buffer.pendingAssistantTsMs = null;
+  }
+
+  private snapshotMemoryTrace(taskId: string): ParsedSessionTrace | undefined {
+    const buffer = this.runtimeTraces.get(taskId);
+    if (!buffer) return undefined;
+    const events = [...buffer.events];
+    if (buffer.pendingAssistantText.trim()) {
+      events.push({
+        timestamp: new Date(buffer.pendingAssistantTsMs ?? Date.now()).toISOString(),
+        type: "assistant_text",
+        summary: redactAndTruncate(buffer.pendingAssistantText),
+        source: "memory"
+      });
+    }
+    return {
+      events,
+      filesTouched: [...buffer.filesTouched],
+      usage: { ...buffer.usage },
+      lastEventMs: buffer.lastEventMs
+    };
+  }
+
+  private recordSessionUpdate(taskId: string, item: AcpUpdate): void {
+    if (!isRecord(item.update)) return;
+    const update = item.update;
+    const kind = typeof update.sessionUpdate === "string" ? update.sessionUpdate : "";
+    // Never capture private thinking / reasoning chunks.
+    if (!kind || kind === "agent_thought_chunk") return;
+
+    const nowMs = Date.now();
+    const buffer = this.getOrCreateRuntimeTrace(taskId);
+    buffer.lastEventMs = nowMs;
+
+    if (kind === "agent_message_chunk") {
+      const chunk = textFromContent(update.content);
+      if (chunk) {
+        if (buffer.pendingAssistantTsMs === null) buffer.pendingAssistantTsMs = nowMs;
+        if (buffer.pendingAssistantText.length < MAX_SUMMARY_LENGTH + 64) {
+          buffer.pendingAssistantText += chunk;
+        }
+      }
+      return;
+    }
+
+    if (kind === "usage_update") {
+      if (typeof update.used === "number" && Number.isFinite(update.used) && update.used >= 0) {
+        buffer.usage.contextTokens = update.used;
+      }
+      const meta = isRecord(update._meta) ? update._meta : undefined;
+      const rawInput = typeof update.input_tokens === "number"
+        ? update.input_tokens
+        : typeof meta?.input_tokens === "number"
+          ? meta.input_tokens
+          : undefined;
+      const rawOutput = typeof update.output_tokens === "number"
+        ? update.output_tokens
+        : typeof meta?.output_tokens === "number"
+          ? meta.output_tokens
+          : undefined;
+      const rawCacheRead = typeof update.cache_read_input_tokens === "number"
+        ? update.cache_read_input_tokens
+        : typeof meta?.cache_read_input_tokens === "number"
+          ? meta.cache_read_input_tokens
+          : 0;
+      if ((rawInput !== undefined && rawInput > 0) || (rawOutput !== undefined && rawOutput > 0)) {
+        buffer.usage.inputTokens += rawInput ?? 0;
+        buffer.usage.outputTokens += rawOutput ?? 0;
+        buffer.usage.cacheReadTokens += rawCacheRead;
+        buffer.usage.apiCalls += 1;
+        buffer.usage.cacheHitRate = computeCacheHitRate(buffer.usage.inputTokens, buffer.usage.cacheReadTokens);
+      }
+      return;
+    }
+
+    if (kind === "tool_call" || kind === "tool_call_update") {
+      this.flushAssistantText(taskId);
+      const callId = typeof update.toolCallId === "string"
+        ? update.toolCallId
+        : typeof update.callId === "string"
+          ? update.callId
+          : undefined;
+      const meta = isRecord(update._meta) ? update._meta : undefined;
+      const toolName =
+        (typeof meta?.["codebuddy.ai/toolName"] === "string" ? meta["codebuddy.ai/toolName"] : undefined) ??
+        (typeof update.name === "string" ? update.name : undefined) ??
+        (typeof update.title === "string" && update.title.length > 0 ? update.title : undefined) ??
+        (callId ? buffer.callToolNames.get(callId) : undefined);
+      const rawInput = update.rawInput ?? update.input;
+      const status = typeof update.status === "string" ? update.status : undefined;
+      const filePath = extractTouchedFilePath(toolName, rawInput);
+      if (filePath) buffer.filesTouched.add(filePath);
+      if (callId && toolName) buffer.callToolNames.set(callId, toolName);
+
+      if (kind === "tool_call") {
+        const summary = summarizeToolInput(toolName, rawInput);
+        const existing = callId
+          ? [...buffer.events].reverse().find((event) => event.type === "tool_call" && event.callId === callId)
+          : undefined;
+        if (existing) {
+          if (toolName) existing.toolName = toolName;
+          if (summary && (!existing.summary || existing.summary === existing.toolName)) existing.summary = summary;
+          if (status) existing.status = status;
+          if (filePath) existing.filePath = filePath;
+        } else {
+          if (callId && !buffer.callStartTimes.has(callId)) buffer.callStartTimes.set(callId, nowMs);
+          this.pushMemoryEvent(buffer, {
+            timestamp: new Date(nowMs).toISOString(),
+            type: "tool_call",
+            toolName,
+            callId,
+            summary,
+            status: status ?? "in_progress",
+            filePath,
+            source: "memory"
+          });
+        }
+        return;
+      }
+
+      // tool_call_update
+      const normalizedStatus = (status ?? "").toLowerCase();
+      const isTerminal =
+        normalizedStatus === "completed" ||
+        normalizedStatus === "failed" ||
+        normalizedStatus === "error" ||
+        normalizedStatus === "cancelled" ||
+        normalizedStatus === "canceled";
+
+      if (!isTerminal) {
+        if (callId) {
+          const existing = [...buffer.events].reverse().find((event) => event.type === "tool_call" && event.callId === callId);
+          if (existing) {
+            const richerSummary = summarizeToolInput(toolName, rawInput);
+            if (richerSummary && (!existing.summary || existing.summary === existing.toolName)) {
+              existing.summary = richerSummary;
+            }
+            if (filePath) existing.filePath = filePath;
+            if (status) existing.status = status;
+          }
+        }
+        return;
+      }
+
+      if (callId && buffer.events.some((event) => (event.type === "tool_result" || event.type === "error") && event.callId === callId)) {
+        return;
+      }
+      const startMs = callId ? buffer.callStartTimes.get(callId) : undefined;
+      const durationMs = startMs !== undefined ? Math.max(0, nowMs - startMs) : undefined;
+      const failed = normalizedStatus === "failed" || normalizedStatus === "error" || normalizedStatus === "cancelled" || normalizedStatus === "canceled";
+      const resultText =
+        extractAcpResultText(update.content) ||
+        extractAcpResultText(update.toolResult) ||
+        (typeof meta?.["codebuddy.ai/toolFailReason"] === "string" ? meta["codebuddy.ai/toolFailReason"] : "") ||
+        (typeof meta?.["codebuddy.ai/toolCancelReason"] === "string" ? meta["codebuddy.ai/toolCancelReason"] : "") ||
+        (status ?? "completed");
+      this.pushMemoryEvent(buffer, {
+        timestamp: new Date(nowMs).toISOString(),
+        type: failed ? "error" : "tool_result",
+        toolName,
+        callId,
+        summary: redactAndTruncate(resultText),
+        status: failed ? normalizedStatus : "completed",
+        durationMs,
+        source: "memory"
+      });
+    }
   }
 
   private async handleServerRequest(taskId: string, request: AcpServerRequest): Promise<unknown> {
@@ -382,4 +689,20 @@ function normalizeModels(value: unknown, fetchedAt: string): ModelInfo[] {
 
 function permissionKey(taskId: string, requestId: string): string {
   return `${taskId}:${requestId}`;
+}
+
+function extractAcpResultText(value: unknown): string {
+  if (typeof value === "string") return value.trim();
+  if (isRecord(value)) {
+    if (typeof value.text === "string") return value.text.trim();
+    if (isRecord(value.content) && typeof value.content.text === "string") return value.content.text.trim();
+  }
+  if (Array.isArray(value)) {
+    return value
+      .map((item) => extractAcpResultText(item))
+      .filter(Boolean)
+      .join(" ")
+      .trim();
+  }
+  return "";
 }

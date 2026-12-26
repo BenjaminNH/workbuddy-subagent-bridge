@@ -11,10 +11,19 @@ const reasoningEfforts = ["disabled", "minimal", "low", "medium", "high", "xhigh
 const permissionModes: PermissionMode[] = ["plan", "default", "acceptEdits", "auto", "dontAsk", "bypassPermissions", "fullAccess"];
 const permissionDescription = "WorkBuddy permission mode. Default plan: read/analyze only. default: ask the bridge before restricted operations. acceptEdits: auto-accept file edits. bypassPermissions: skip permission prompts (danger). fullAccess: skip all permission checks including dangerous commands (extreme danger). Unsupported values are rejected.";
 
-export async function createMcpServer(statePath: string, cliPath?: string): Promise<Server> {
+export interface CreateMcpServerOptions {
+  productConfigPath?: string | null;
+  sessionProjectRoots?: readonly string[];
+}
+
+export async function createMcpServer(
+  statePath: string,
+  cliPath?: string,
+  options: CreateMcpServerOptions = {}
+): Promise<Server> {
   const registry = new TaskRegistry(statePath);
   await registry.load();
-  const service = new BridgeService(registry, cliPath);
+  const service = new BridgeService(registry, cliPath, options.productConfigPath, options.sessionProjectRoots);
   const server = new Server({ name: "workbuddy-subagent-bridge", version: "0.1.0" }, { capabilities: { tools: {} } });
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [
@@ -25,6 +34,7 @@ export async function createMcpServer(statePath: string, cliPath?: string): Prom
     { name: "workbuddy_session_close", description: "Close the local ACP process and mark the task completed.", inputSchema: { type: "object", required: ["taskId"], properties: { taskId: { type: "string" } } } },
     { name: "workbuddy_session_permission_reply", description: "Reply to a pending ACP permission request. Inspect workbuddy_session_status first and pass the raw response payload expected by the current WorkBuddy version.", inputSchema: { type: "object", required: ["taskId", "requestId", "response"], properties: { taskId: { type: "string" }, requestId: { type: "string" }, response: { type: "object", description: "Raw ACP permission response payload; do not invent a format if the current WorkBuddy request provides an explicit choice schema." } } } },
     { name: "workbuddy_session_report", description: "Read the in-memory report produced by a completed prompt. Reports are not persisted in the task registry.", inputSchema: { type: "object", required: ["taskId"], properties: { taskId: { type: "string" } } } },
+    { name: "workbuddy_session_trace", description: "Read standardized execution trace events, touched files, token usage, and reference model pricing for a WorkBuddy task (merges live ACP buffer with persisted disk session JSONL).", inputSchema: { type: "object", required: ["taskId"], properties: { taskId: { type: "string" }, limit: { type: "integer", minimum: 1, maximum: 100, default: 30, description: "Maximum number of recent events to return (default 30, max 100)." }, includeText: { type: "boolean", default: false, description: "Include concise assistant text snippets (default false; private reasoning is never included)." } } } },
     { name: "workbuddy_status", description: "List persisted WorkBuddy tasks and their current lifecycle status.", inputSchema: { type: "object", properties: {} } },
     { name: "workbuddy_models", description: "List the WorkBuddy model catalog. By default returns the cli picker subset; all=true adds the full cached product catalog. Any returned modelId can be used by workbuddy_session_start, including ids that are not in the current picker.", inputSchema: { type: "object", properties: { all: { type: "boolean", description: "Return the full cached product catalog instead of only the current cli picker subset." } } } },
     { name: "workbuddy_doctor", description: "Check Node, CodeBuddy CLI, and ACP stdio initialization.", inputSchema: { type: "object", properties: {} } }
@@ -39,14 +49,25 @@ export async function createMcpServer(statePath: string, cliPath?: string): Prom
           result = await service.start({ cwd: String(args.cwd), prompt: String(args.prompt), modelId: optionalString(args.modelId), permissionMode: parsePermissionMode(args.permissionMode), reasoningEffort: parseReasoningEffort(args.reasoningEffort), backend: parseBackend(args.backend), acceptanceCriteria: optionalString(args.acceptanceCriteria), waitForCompletion: args.waitForCompletion === true });
           break;
         case "workbuddy_session_send": result = await service.send({ taskId: String(args.taskId), message: String(args.message) }); break;
-        case "workbuddy_session_status": result = await service.status(String(args.taskId)); break;
+        case "workbuddy_session_status": result = await service.statusSummary(String(args.taskId)); break;
         case "workbuddy_session_cancel": result = await service.cancel(String(args.taskId)); break;
         case "workbuddy_session_close": result = await service.close(String(args.taskId)); break;
         case "workbuddy_session_permission_reply":
           if (args.response === undefined) throw new Error("response is required for workbuddy_session_permission_reply");
           result = await service.replyPermission(String(args.taskId), String(args.requestId), args.response);
           break;
-        case "workbuddy_session_report": result = await service.report(String(args.taskId)); break;
+        case "workbuddy_session_report": {
+          const report = await service.report(String(args.taskId));
+          const traceSummary = await service.reportTraceSummary(String(args.taskId));
+          result = { ...report, traceSummary };
+          break;
+        }
+        case "workbuddy_session_trace":
+          result = await service.trace(String(args.taskId), {
+            limit: optionalInteger(args.limit),
+            includeText: args.includeText === true
+          });
+          break;
         case "workbuddy_status": result = await service.listTasks(); break;
         case "workbuddy_models": result = await service.listModels(args.all === true); break;
         case "workbuddy_doctor": { const { runDoctor } = await import("./doctor.js"); result = await runDoctor(cliPath); break; }
@@ -55,9 +76,6 @@ export async function createMcpServer(statePath: string, cliPath?: string): Prom
       if (request.params.name === "workbuddy_session_start" && isTaskResult(result)) {
         const risk = permissionRisk(result.task.permissionMode);
         result = { ...result, permissionRisk: risk.level, permissionWarning: risk.warning };
-      }
-      if (request.params.name === "workbuddy_session_status" && result && typeof result === "object") {
-        result = { task: result, reportAvailable: service.hasReport(String(args.taskId)) };
       }
       result = sanitizeSessionResult(result);
       return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
@@ -75,6 +93,11 @@ export async function startMcpServer(statePath = defaultStatePath(), cliPath?: s
 
 function optionalString(value: unknown): string | undefined {
   return typeof value === "string" && value.length ? value : undefined;
+}
+
+function optionalInteger(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value)) return Math.floor(value);
+  return undefined;
 }
 
 function parsePermissionMode(value: unknown): PermissionMode | undefined {
