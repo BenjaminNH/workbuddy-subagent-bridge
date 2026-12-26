@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { BridgeService } from "./service.js";
+import { BridgeService, readServiceDefaultsFromEnv } from "./service.js";
 import { TaskRegistry } from "./task-registry.js";
 
 const cli = String.raw`import readline from "node:readline";
@@ -261,6 +261,64 @@ describe("BridgeService reasoning effort", () => {
       const resumed = await service.send({ taskId: result.task.taskId, message: "again" });
       expect(resumed.text).toBe("EFFORT=high");
       await service.close(result.task.taskId);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("applies env default model, reasoningEffort, and contextWindow on start and reload", async () => {
+    const configCli = String.raw`import readline from "node:readline";
+const output = (value) => process.stdout.write(JSON.stringify(value) + "\n");
+const input = readline.createInterface({ input: process.stdin });
+let effort = "unset";
+let ctx = "unset";
+const modelArgIdx = process.argv.indexOf("--model");
+const launchedModel = modelArgIdx >= 0 ? process.argv[modelArgIdx + 1] : "none";
+input.on("line", (line) => {
+  const request = JSON.parse(line);
+  if (request.method === "initialize") output({ jsonrpc: "2.0", id: request.id, result: { protocolVersion: 1 } });
+  else if (request.method === "session/new") output({ jsonrpc: "2.0", id: request.id, result: { sessionId: "defaults-session" } });
+  else if (request.method === "session/load") output({ jsonrpc: "2.0", id: request.id, result: {} });
+  else if (request.method === "session/set_config_option") {
+    if (request.params.configId === "thought_level") effort = request.params.value;
+    if (request.params.configId === "context_window") {
+      if (launchedModel === "hy4.1-flash") {
+        output({ jsonrpc: "2.0", id: request.id, error: { code: -32000, message: "Invalid context_window value" } });
+        return;
+      }
+      ctx = request.params.value;
+    }
+    output({ jsonrpc: "2.0", id: request.id, result: { configOptions: [{ id: request.params.configId, currentValue: request.params.value }] } });
+  }
+  else if (request.method === "session/prompt") output({ jsonrpc: "2.0", id: request.id, result: { content: [{ type: "text", text: launchedModel + "|" + effort + "|" + ctx }] } });
+});`;
+    const directory = await mkdtemp(join(tmpdir(), "workbuddy-defaults-"));
+    const cliPath = join(directory, "config-cli.mjs");
+    await writeFile(cliPath, configCli, "utf8");
+    const registry = new TaskRegistry(join(directory, "tasks.json"));
+    const defaults = readServiceDefaultsFromEnv({
+      WORKBUDDY_DEFAULT_MODEL: "deepseek-v4.1-flash",
+      WORKBUDDY_DEFAULT_REASONING_EFFORT: "max",
+      WORKBUDDY_DEFAULT_CONTEXT_WINDOW: "1000000"
+    });
+    const service = new BridgeService(registry, cliPath, null, undefined, defaults);
+    try {
+      const started = await service.start({ cwd: directory, prompt: "run", waitForCompletion: true });
+      expect(started.text).toBe("deepseek-v4.1-flash|max|1000000");
+      expect(started.task.modelId).toBe("deepseek-v4.1-flash");
+      expect(started.task.reasoningEffort).toBe("max");
+      expect(started.task.contextWindow).toBe(1000000);
+      await service.close(started.task.taskId);
+
+      const resumed = await service.send({ taskId: started.task.taskId, message: "follow-up" });
+      expect(resumed.text).toBe("deepseek-v4.1-flash|max|1000000");
+      await service.close(started.task.taskId);
+
+      // Explicit other model that rejects context_window gracefully skips the default contextWindow.
+      const fallbackModel = await service.start({ cwd: directory, prompt: "run", modelId: "hy4.1-flash", waitForCompletion: true });
+      expect(fallbackModel.text).toBe("hy4.1-flash|max|unset");
+      expect(fallbackModel.task.contextWindow).toBeUndefined();
+      await service.close(fallbackModel.task.taskId);
     } finally {
       await rm(directory, { recursive: true, force: true });
     }

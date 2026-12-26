@@ -27,7 +27,7 @@ export async function createMcpServer(
   const server = new Server({ name: "workbuddy-subagent-bridge", version: "0.1.0" }, { capabilities: { tools: {} } });
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [
-    { name: "workbuddy_session_start", description: "Start a current-version WorkBuddy session. ACP mode returns a taskId immediately by default; poll status and request the report after completion. Set waitForCompletion=true when a blocking report is preferred.", inputSchema: { type: "object", required: ["cwd", "prompt"], properties: { cwd: { type: "string", description: "Explicit existing workspace directory." }, prompt: { type: "string" }, modelId: { type: "string", description: "Optional model ID from workbuddy_models. When omitted, the bridge uses the current WorkBuddy catalog default." }, backend: { type: "string", enum: ["auto", "acp", "cli"], default: "auto", description: "auto prefers ACP and may use one-shot CLI fallback only before a prompt is submitted." }, permissionMode: { type: "string", enum: permissionModes, default: "plan", description: permissionDescription }, reasoningEffort: { type: "string", enum: reasoningEfforts, description: "Optional WorkBuddy Deep Thinking effort (thought_level config), e.g. high or xhigh." }, acceptanceCriteria: { type: "string" }, waitForCompletion: { type: "boolean", default: false, description: "If true, wait for the first prompt report; otherwise return the taskId immediately." } } } },
+    { name: "workbuddy_session_start", description: "Start a current-version WorkBuddy session. ACP mode returns a taskId immediately by default; poll status and request the report after completion. Set waitForCompletion=true when a blocking report is preferred.", inputSchema: { type: "object", required: ["cwd", "prompt"], properties: { cwd: { type: "string", description: "Explicit existing workspace directory." }, prompt: { type: "string" }, modelId: { type: "string", description: "Optional model ID from workbuddy_models. When omitted, uses WORKBUDDY_DEFAULT_MODEL if set, otherwise the current WorkBuddy catalog default." }, backend: { type: "string", enum: ["auto", "acp", "cli"], default: "auto", description: "auto prefers ACP and may use one-shot CLI fallback only before a prompt is submitted." }, permissionMode: { type: "string", enum: permissionModes, default: "plan", description: permissionDescription }, reasoningEffort: { type: "string", enum: reasoningEfforts, description: "Optional WorkBuddy Deep Thinking effort (thought_level config), e.g. high, xhigh, or max. Defaults to WORKBUDDY_DEFAULT_REASONING_EFFORT if set." }, contextWindow: { type: "integer", minimum: 1, description: "Optional context window token budget (context_window config), e.g. 300000, 600000, or 1000000. Defaults to WORKBUDDY_DEFAULT_CONTEXT_WINDOW if set." }, acceptanceCriteria: { type: "string" }, waitForCompletion: { type: "boolean", default: false, description: "If true, wait for the first prompt report; otherwise return the taskId immediately." } } } },
     { name: "workbuddy_session_send", description: "Send a follow-up message to the same WorkBuddy session.", inputSchema: { type: "object", required: ["taskId", "message"], properties: { taskId: { type: "string" }, message: { type: "string" } } } },
     { name: "workbuddy_session_status", description: "Read task/session status and any pending ACP permission requests without sending a prompt.", inputSchema: { type: "object", required: ["taskId"], properties: { taskId: { type: "string" } } } },
     { name: "workbuddy_session_cancel", description: "Cancel the active WorkBuddy session.", inputSchema: { type: "object", required: ["taskId"], properties: { taskId: { type: "string" } } } },
@@ -46,7 +46,7 @@ export async function createMcpServer(
       let result: unknown;
       switch (request.params.name) {
         case "workbuddy_session_start":
-          result = await service.start({ cwd: String(args.cwd), prompt: String(args.prompt), modelId: optionalString(args.modelId), permissionMode: parsePermissionMode(args.permissionMode), reasoningEffort: parseReasoningEffort(args.reasoningEffort), backend: parseBackend(args.backend), acceptanceCriteria: optionalString(args.acceptanceCriteria), waitForCompletion: args.waitForCompletion === true });
+          result = await service.start({ cwd: String(args.cwd), prompt: String(args.prompt), modelId: optionalString(args.modelId), permissionMode: parsePermissionMode(args.permissionMode), reasoningEffort: parseReasoningEffort(args.reasoningEffort), contextWindow: parseContextWindow(args.contextWindow), backend: parseBackend(args.backend), acceptanceCriteria: optionalString(args.acceptanceCriteria), waitForCompletion: args.waitForCompletion === true });
           break;
         case "workbuddy_session_send": result = await service.send({ taskId: String(args.taskId), message: String(args.message) }); break;
         case "workbuddy_session_status": result = await service.statusSummary(String(args.taskId)); break;
@@ -112,6 +112,15 @@ function parseReasoningEffort(value: unknown): string | undefined {
   if (!effort) return undefined;
   if (!reasoningEfforts.includes(effort)) throw new Error(`Unsupported reasoningEffort: ${effort}. Supported: ${reasoningEfforts.join(", ")}`);
   return effort;
+}
+
+function parseContextWindow(value: unknown): number | undefined {
+  if (value === undefined || value === null || value === "") return undefined;
+  const num = typeof value === "number" ? value : typeof value === "string" ? Number(value) : NaN;
+  if (!Number.isSafeInteger(num) || num <= 0) {
+    throw new Error(`Unsupported contextWindow: ${String(value)}. Expected a positive integer (e.g. 300000, 600000, 1000000).`);
+  }
+  return num;
 }
 
 function parseBackend(value: unknown): "auto" | "acp" | "cli" | undefined {

@@ -27,6 +27,7 @@ export interface TaskRecord {
   modelId?: string;
   permissionMode: PermissionMode;
   reasoningEffort?: string;
+  contextWindow?: number;
   status: TaskStatus;
   acceptanceCriteria?: string;
   createdAt: string;
@@ -62,6 +63,7 @@ export interface SessionStartInput {
   modelId?: string;
   permissionMode?: PermissionMode;
   reasoningEffort?: string;
+  contextWindow?: number;
   acceptanceCriteria?: string;
   backend?: "auto" | BackendKind;
   waitForCompletion?: boolean;

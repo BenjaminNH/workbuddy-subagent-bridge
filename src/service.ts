@@ -45,6 +45,23 @@ import { isRecord, textFromContent } from "./utils.js";
 const execFileAsync = promisify(execFile);
 // Used only when the WorkBuddy product cache is missing. That cache is the GUI list.
 const LOCAL_TEST_MODEL_PRIORITY = ["auto", "glm-5v-turbo"];
+const VALID_REASONING_EFFORTS = new Set(["disabled", "minimal", "low", "medium", "high", "xhigh", "max", "enabled"]);
+
+export interface ServiceDefaults {
+  modelId?: string;
+  reasoningEffort?: string;
+  contextWindow?: number;
+}
+
+export function readServiceDefaultsFromEnv(env: NodeJS.ProcessEnv = process.env): ServiceDefaults {
+  const modelId = env.WORKBUDDY_DEFAULT_MODEL?.trim() || undefined;
+  const rawEffort = env.WORKBUDDY_DEFAULT_REASONING_EFFORT?.trim() || undefined;
+  const reasoningEffort = rawEffort && VALID_REASONING_EFFORTS.has(rawEffort) ? rawEffort : undefined;
+  const rawContext = env.WORKBUDDY_DEFAULT_CONTEXT_WINDOW?.trim();
+  const parsedContext = rawContext ? Number(rawContext) : NaN;
+  const contextWindow = Number.isSafeInteger(parsedContext) && parsedContext > 0 ? parsedContext : undefined;
+  return { modelId, reasoningEffort, contextWindow };
+}
 
 interface RuntimeTraceBuffer {
   events: TraceEvent[];
@@ -68,20 +85,26 @@ export class BridgeService {
     private readonly registry: TaskRegistry,
     private readonly cliPath = defaultCliPath(),
     private readonly productConfigPath: string | null = defaultProductConfigPath(),
-    private readonly sessionProjectRoots?: readonly string[]
+    private readonly sessionProjectRoots?: readonly string[],
+    private readonly defaults: ServiceDefaults = readServiceDefaultsFromEnv()
   ) {}
 
   async start(input: SessionStartInput): Promise<SessionResult> {
     const cwd = resolve(input.cwd);
     const backend = input.backend === "cli" ? "cli" : "acp";
     const permissionMode = input.permissionMode ?? "plan";
+    const effectiveModelId = input.modelId ?? this.defaults.modelId;
+    const effectiveReasoningEffort = input.reasoningEffort ?? this.defaults.reasoningEffort;
+    const explicitContextWindow = input.contextWindow !== undefined;
+    const effectiveContextWindow = input.contextWindow ?? this.defaults.contextWindow;
     const task: TaskRecord = {
       taskId: newTaskId(),
       backend,
       cwd,
-      modelId: input.modelId,
+      modelId: effectiveModelId,
       permissionMode,
-      reasoningEffort: input.reasoningEffort,
+      reasoningEffort: effectiveReasoningEffort,
+      contextWindow: effectiveContextWindow,
       status: "created",
       acceptanceCriteria: input.acceptanceCriteria,
       createdAt: now(),
@@ -93,7 +116,7 @@ export class BridgeService {
     if (backend === "cli") return this.runCliFallback(task, input.prompt);
     let client: AcpClient | undefined;
     try {
-      const models = await this.modelCandidates(input.modelId);
+      const models = await this.modelCandidates(effectiveModelId);
       let lastError: unknown;
       let selectedModel: string | undefined;
       for (const candidate of models) {
@@ -109,7 +132,13 @@ export class BridgeService {
             onExit: (error) => this.handleClientExit(task.taskId, error)
           });
           const session = await client.newSession();
-          if (input.reasoningEffort) await client.setConfigOption(session.sessionId, "thought_level", input.reasoningEffort);
+          if (effectiveReasoningEffort) {
+            await this.applySessionConfig(client, session.sessionId, "thought_level", effectiveReasoningEffort, input.reasoningEffort !== undefined);
+          }
+          if (effectiveContextWindow !== undefined) {
+            const applied = await this.applySessionConfig(client, session.sessionId, "context_window", String(effectiveContextWindow), explicitContextWindow);
+            if (!applied) task.contextWindow = undefined;
+          }
           selectedModel = candidate;
           task.modelId = selectedModel;
           task.sessionId = session.sessionId;
@@ -179,7 +208,12 @@ export class BridgeService {
         }
         this.clients.set(task.taskId, client);
       }
-      if (task.reasoningEffort) await client.setConfigOption(task.sessionId, "thought_level", task.reasoningEffort);
+      if (task.reasoningEffort) {
+        await this.applySessionConfig(client, task.sessionId, "thought_level", task.reasoningEffort, false);
+      }
+      if (task.contextWindow !== undefined) {
+        await this.applySessionConfig(client, task.sessionId, "context_window", String(task.contextWindow), false);
+      }
       const result = await this.sendInternal(task, client, input.message);
       this.reports.set(task.taskId, { text: result.text, updates: result.updates });
       return result;
@@ -605,6 +639,27 @@ export class BridgeService {
     const task = await this.registry.get(taskId);
     if (!task) throw new Error(`Unknown task: ${taskId}`);
     return task;
+  }
+
+  private async applySessionConfig(
+    client: AcpClient,
+    sessionId: string,
+    configId: string,
+    value: string,
+    strict: boolean
+  ): Promise<boolean> {
+    try {
+      await client.setConfigOption(sessionId, configId, value);
+      return true;
+    } catch (error) {
+      if (strict) throw error;
+      logEvent("session_config_skipped", {
+        configId,
+        value,
+        reason: error instanceof Error ? error.message : String(error)
+      });
+      return false;
+    }
   }
 
   private async liveCatalog(): Promise<ModelInfo[]> {
