@@ -167,7 +167,7 @@ workbuddy-t3 install
 
 `workbuddy_models` 默认返回 WorkBuddy 当前 `cli` 模型选择器里的条目，数量随 WorkBuddy 配置变化。2026-12-30 在 WorkBuddy 5.13.2 的本机缓存快照中核对：最新 `acc-product-config-v3-<pid>-<uuid>.json` 的 `cli` 选择器为 23 个模型（含 `fast-model`、`balanced-model`、`deep-model`、`hy4std`、`hy4.1-flash`、`deepseek-v4.1-flash` 等）；5.11 的分层目录仍为 `fast-model`、`balanced-model`、`deep-model`。
 
-传 `all: true` 会合并缓存中的完整产品目录（同一快照实测 67 个，来源为 `%USERPROFILE%\.workbuddy\cache` 的当前进程 spill 文件及同目录最丰富的 `acc-product-config-v3-*` sibling，含 `deepseek-v4.1-flash`、`glm-5.4`、`kimi-k3.1-pro` 等）。模型数量随 WorkBuddy 更新变化，以 `workbuddy_models --all` 或 MCP 返回为准。CLI 接受目录中的任意模型 ID，即使它不在当前选择器里；已实测把 `deepseek-v4.1-flash`、`glm-5.4`、`kimi-k3.1-pro` 直接传给 `workbuddy_session_start` 的 `modelId`，均返回 `MODEL_OK`。
+传 `all: true` 会合并缓存中的完整产品目录（同一快照实测 67 个，来源为 `%USERPROFILE%\.workbuddy\cache` 的当前进程 spill 文件及同目录最丰富的 `acc-product-config-v3-*` sibling，含 `deepseek-v4.1-flash`、`glm-5.4`、`kimi-k3.1-pro` 等）。模型数量随 WorkBuddy 更新变化，CLI 以 `workbuddy-t3 models --all`、MCP 以 `workbuddy_models({all:true})` 返回为准。CLI 接受目录中的任意模型 ID，即使它不在当前选择器里；已实测把 `deepseek-v4.1-flash`、`glm-5.4`、`kimi-k3.1-pro` 直接传给 `workbuddy_session_start` 的 `modelId`，均返回 `MODEL_OK`。
 
 ACP `session/new` 只公布选择器子集；`_codebuddy.ai/models/refresh` 仅对 Web UI 客户端开放（stdio 返回 `web-ui-only`），所以 Bridge 从产品配置缓存读取完整目录。
 

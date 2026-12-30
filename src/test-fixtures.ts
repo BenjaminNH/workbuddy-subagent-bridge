@@ -213,13 +213,11 @@ export function killProcessTree(pid: number | undefined): void {
     try {
       execFileSync("taskkill", ["/pid", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true, timeout: 5000 });
     } catch {
-      // Process already exited.
     }
   }
   try {
     process.kill(pid);
   } catch {
-    // Process already exited.
   }
 }
 
