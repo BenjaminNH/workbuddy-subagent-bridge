@@ -1,4 +1,5 @@
 import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -143,7 +144,7 @@ export function makeJwt(payload: Record<string, unknown>): string {
 
 export function jwtExpiringIn(seconds: number, extra: Record<string, unknown> = {}): string {
   const nowSeconds = Math.floor(Date.now() / 1000);
-  return makeJwt({ iat: nowSeconds - 60, exp: nowSeconds + seconds, ...extra });
+  return makeJwt({ iat: nowSeconds - 60, exp: nowSeconds + seconds, jti: `synthetic-${randomUUID()}`, ...extra });
 }
 
 export async function waitFor<T>(

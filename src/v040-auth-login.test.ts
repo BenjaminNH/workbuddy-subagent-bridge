@@ -78,7 +78,14 @@ input.on("line", (line) => {
 const fakeTaskCli = String.raw`import fs from "node:fs";
 import readline from "node:readline";
 const observedPath = process.env.FAKE_OBSERVED_ENV_FILE;
-if (observedPath) fs.writeFileSync(observedPath + "." + process.pid, JSON.stringify({ token: process.env.CODEBUDDY_AUTH_TOKEN ?? null }));
+if (observedPath) {
+  const tokenPresent = Object.prototype.hasOwnProperty.call(process.env, "CODEBUDDY_AUTH_TOKEN");
+  fs.writeFileSync(observedPath, JSON.stringify({
+    callId: process.env.FAKE_CALL_ID ?? null,
+    tokenPresent,
+    token: typeof process.env.CODEBUDDY_AUTH_TOKEN === "string" ? process.env.CODEBUDDY_AUTH_TOKEN : null
+  }), "utf8");
+}
 const output = (value) => process.stdout.write(JSON.stringify(value) + "\n");
 const input = readline.createInterface({ input: process.stdin });
 input.on("line", (line) => {
@@ -95,6 +102,31 @@ input.on("line", (line) => {
   }
 });
 `;
+
+interface LaunchObservation {
+  callId: string;
+  tokenPresent: boolean;
+  token: string | null;
+}
+
+async function readLaunchObservation(path: string): Promise<LaunchObservation> {
+  return await waitFor(async () => {
+    try {
+      const value: unknown = await readJsonFile(path);
+      if (
+        !isRecord(value) ||
+        typeof value.callId !== "string" ||
+        typeof value.tokenPresent !== "boolean" ||
+        (value.token !== null && typeof value.token !== "string")
+      ) {
+        return undefined;
+      }
+      return { callId: value.callId, tokenPresent: value.tokenPresent, token: value.token };
+    } catch {
+      return undefined;
+    }
+  }, 3000);
+}
 
 describe("v0.4.0 login entrypoints without tokens", () => {
   it.each([
@@ -301,26 +333,59 @@ describe("v0.4.0 runtime token snapshot handling", () => {
         JSON.stringify({ version: 1, token, methodId: "internal", savedAt: new Date().toISOString() }),
         "utf8"
       );
-      const observedPath = join(environment.root, "observed");
-      process.env.FAKE_OBSERVED_ENV_FILE = observedPath;
-      process.env.FAKE_PROMPT_MODE = "401";
+      const firstObservedPath = join(environment.root, "first-launch.observed.json");
+      const secondObservedPath = join(environment.root, "second-launch.observed.json");
       const cliPath = await writeFakeCli(environment.root, "unauthorized-cli", fakeTaskCli);
       const registry = new TaskRegistry(join(environment.root, "tasks.json"));
       const service = new BridgeService(registry, cliPath, null, [environment.projectsRoot]);
-      await resultWithin(
-        service.start({ cwd: environment.root, prompt: "first", modelId: "model-default", waitForCompletion: true }),
-        4000
-      );
-      process.env.FAKE_PROMPT_MODE = "ok";
-      const second = await service.start({ cwd: environment.root, prompt: "second", modelId: "model-default", waitForCompletion: true });
-      expect(second.text).toBe("OK");
-      await service.close(second.task.taskId);
-      const entries = await waitFor(async () => {
-        const names = (await readdir(environment.root)).filter((name) => name.startsWith("observed."));
-        return names.length ? names : undefined;
-      });
-      const observed = JSON.parse(await readFile(join(environment.root, entries[entries.length - 1]!), "utf8")) as { token: string | null };
-      expect(observed.token).toBeNull();
+      try {
+        process.env.FAKE_PROMPT_MODE = "401";
+        process.env.FAKE_OBSERVED_ENV_FILE = firstObservedPath;
+        process.env.FAKE_CALL_ID = "first-launch";
+        const firstOutcome = await resultWithin(
+          service.start({ cwd: environment.root, prompt: "first", modelId: "model-default", waitForCompletion: true }),
+          4000
+        );
+        expect(firstOutcome.status).toBe("rejected");
+        if (firstOutcome.status === "rejected") {
+          const message = firstOutcome.error instanceof Error ? firstOutcome.error.message : String(firstOutcome.error);
+          expect(message).toMatch(/401/);
+          expect(message).toMatch(/login|登录/i);
+        }
+        const firstTasks = await service.listTasks();
+        expect(firstTasks).toHaveLength(1);
+        const firstTask = firstTasks[0]!;
+        expect(firstTask.status).toBe("failed");
+        expect(firstTask.lastError).toMatch(/401/);
+        expect(firstTask.lastError).toMatch(/login|登录/i);
+        expect(await readLaunchObservation(firstObservedPath)).toEqual({
+          callId: "first-launch",
+          tokenPresent: true,
+          token
+        });
+
+        process.env.FAKE_PROMPT_MODE = "ok";
+        process.env.FAKE_OBSERVED_ENV_FILE = secondObservedPath;
+        process.env.FAKE_CALL_ID = "second-launch";
+        const secondOutcome = await resultWithin(
+          service.start({ cwd: environment.root, prompt: "second", modelId: "model-default", waitForCompletion: true }),
+          4000
+        );
+        expect(secondOutcome.status).toBe("fulfilled");
+        if (secondOutcome.status === "fulfilled") {
+          expect(secondOutcome.value.task.taskId).not.toBe(firstTask.taskId);
+          expect(secondOutcome.value.text).toBe("OK");
+          expect(await readLaunchObservation(secondObservedPath)).toEqual({
+            callId: "second-launch",
+            tokenPresent: false,
+            token: null
+          });
+        }
+      } finally {
+        for (const task of await service.listTasks()) {
+          await service.close(task.taskId).catch(() => undefined);
+        }
+      }
     });
   });
 });
