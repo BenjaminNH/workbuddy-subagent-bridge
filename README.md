@@ -184,7 +184,7 @@ ACP `session/new` 只公布选择器子集；`_codebuddy.ai/models/refresh` 仅�
 | `WORKBUDDY_DEFAULT_CONTEXT_WINDOW` | 未设置 | `context_window` 默认值，正整数 token 数 |
 | `WORKBUDDY_LOGIN_TIMEOUT_MS` | `180000` | 登录等待超时，单位毫秒 |
 
-`session_send` 对显式传入的 `reasoningEffort` / `contextWindow` 再次设置失败会直接返回错误，不会静默跳过；只有来自环境默认值、且 WorkBuddy 明确返回不支持该配置项时，Bridge 才会记录跳过并清理任务记录中的对应默认值。网络、通信、协议异常不会被吞掉。启动阶段默认 `thought_level` 被拒绝时，任务记录会同步清除该默认值。
+`session_send` 对显式传入的 `reasoningEffort` / `contextWindow` 再次设置失败会直接返回错误，不会静默跳过；只有来自环境默认值、且 WorkBuddy 明确表明该配置方法或参数不支持/无效时，Bridge 才会记录跳过并清理任务记录中的对应默认值。网络、通信、协议、认证异常不会被吞掉。启动阶段默认 `thought_level` 被拒绝时，任务记录会同步清除该默认值。
 
 ## 权限模式
 
@@ -226,7 +226,7 @@ ACP `session/new` 只公布选择器子集；`_codebuddy.ai/models/refresh` 仅�
 
 - `workbuddy_session_status` 返回 `task`、`reportAvailable`、`progressSummary`（耗时、最近动作、最近工具、停滞提示）和 `usageSummary`（token 用量与上下文 token）。
 - `workbuddy_session_report` 保留报告正文并附带 `traceSummary`（耗时、工具调用数、触及文件、用量）。
-- `workbuddy_session_trace` 合并当前进程的 ACP 内存轨迹与磁盘 session JSONL；默认排除 `assistant_text`、始终排除私有思考块，`includeText: true` 才返回简短助手文本，`limit` 默认 30、上限 100。磁盘 JSONL 按 `mtime + size` 轻缓存并在变化时失效；越界时间戳会安全回退而不丢弃整份历史；用量跨 `providerData.messageId` / `message.id` 去重并含无 ID 兜底，`cacheHitRate` 限制在 `[0, 1]`。
+- `workbuddy_session_trace` 合并当前进程的 ACP 内存轨迹与磁盘 session JSONL；默认排除 `assistant_text`、始终排除私有思考块，`includeText: true` 才返回简短助手文本，`limit` 默认 30、上限 100。磁盘 JSONL 按 `mtime + size` 轻缓存并在变化时失效；越界时间戳会安全回退而不丢弃整份历史；用量跨 `providerData.messageId` / `message.id` 去重并记录命中消息的全部 ID 别名（处理 A、A+B、B），无消息 ID 时按 `callId` 区分独立调用并保留兜底去重，`cacheHitRate` 限制在 `[0, 1]`。
 - `workbuddy_session_close` 只释放本地 ACP 客户端、拒绝残留权限等待并清除内存轨迹，保留 `cancelled`、`failed`、`uncertain` 等既有终态，不会把失败或取消的任务改写为 `completed`。
 
 ## 安全边界和当前限制
@@ -235,8 +235,8 @@ ACP `session/new` 只公布选择器子集；`_codebuddy.ai/models/refresh` 仅�
 - 默认使用 `plan`，高风险权限必须在任务级别显式指定。
 - 日志只记录基础生命周期信息，不记录 prompt、结果正文、文件内容或凭据。
 - ACP 是多轮任务的主路径；CLI 只用于一次性任务或 ACP 启动前失败的兼容场景。
-- ACP 握手、会话创建/加载、配置设置与取消请求都有有界超时；MCP 进程在 stdin `end`/`close` 或退出信号下停止接受新请求，并在限时内回收活跃 ACP 客户端及其子进程树（Windows 使用进程树终止）。
-- ACP 预检失败后回退的一次性 CLI 若返回认证拒绝（包括 `Authentication required` 且正文为空），任务标记为 `failed`、`reportAvailable=false` 并保留明确错误与重登提示，不会标记为 `awaiting_review`。执行前可确定的认证拒绝不标记为 `uncertain`，避免重复执行；只有 prompt 已提交且可能产生副作用、结果无法确认时才标记为 `uncertain`，并且不会自动重放。
+- ACP 握手、会话创建/加载、配置设置与取消请求都有有界超时；`session/prompt` 默认 30 分钟有界超时（可用 `AcpClientOptions.promptTimeoutMs` 缩短验证）；超时清理 pending、释放任务 ACP 客户端与权限等待，已提交结果不确定的任务标记为 `uncertain` 并拒绝重放。`authenticate` 仍受登录总时限保护。MCP 进程在 stdin `end`/`close` 或退出信号下停止接受新请求，并在限时内回收活跃 ACP 客户端及其子进程树（Windows 使用进程树终止）。
+- ACP 预检失败后回退的一次性 CLI 若返回认证拒绝（包括 `Authentication required` 且正文为空），任务标记为 `failed`、`reportAvailable=false`，仅失效本次实际注入的 token 快照（不影响并发新凭据），并保留明确错误与重登提示，不会标记为 `awaiting_review`；正常成功回答中提及 401 不会被当作认证拒绝。执行前可确定的认证拒绝不标记为 `uncertain`，避免重复执行；只有 prompt 已提交且可能产生副作用、结果无法确认时才标记为 `uncertain`，并且不会自动重放。
 - WorkBuddy 5.11 不再写固定的 `acc-product-config-v3.json`。Bridge 会从 `~/.workbuddy/cache` 选择当前进程的 `acc-product-config-v3-<pid>-<uuid>.json`，并以 `CODEBUDDY_HOST=workbuddy-desktop` 启动 CLI；找不到时回退到 ACP `session/new` 的内置模型列表。
 - CodeBuddy CLI 仍未实现 `session/cancel`；取消任务时 Bridge 会终止该任务的 ACP 子进程，持久化 session 仍可在后续 `session_send` 时加载。
 - 如果 CodeBuddy CLI 未登录，ACP 会返回 `refusal`。Bridge 将任务标记为 `failed` 并返回原始错误与重登提示，不会把空报告当作成功，也不会把它标成不可重放的 `uncertain`。
