@@ -27,9 +27,9 @@
 
 ### Compatibility and validation
 
-- Verified WorkBuddy 5.13.2 / CodeBuddy CLI 2.185.0 on Windows for versioned CLI discovery, CLI `--version`, isolated tokenless login entry/URL emission, timeout/shutdown cleanup, and package build/pack; real account authorization and full task E2E were not completed in this validation and remain user-run steps.
+- Verified WorkBuddy 5.13.2 / CodeBuddy CLI 2.185.0 on Windows in an isolated profile: tokenless login entry/URL emission and timeout cleanup, real authorization issuing a new JWT, both `doctor` auth states reporting `valid`, cached model discovery, real task start and follow-up (`session_send`), report and `workbuddy_session_trace`, terminal status preservation, and MCP stdin EOF exit 0. T3 Code GUI and live server 401 were not part of this validation.
 - Verified the latest cached model catalog snapshot (2026-12-30) from `%USERPROFILE%\.workbuddy\cache\acc-product-config-v3-<pid>-<uuid>.json` plus the richest sibling: 23 models in the `cli` picker and 67 in the full cached union.
-- Historical full real-task validation: WorkBuddy 5.12.3 / CodeBuddy CLI 2.181.0.
+- Historical full real-task validation was also performed on WorkBuddy 5.12.3 / CodeBuddy CLI 2.181.0.
 - Upgrade by installing 0.4.0 and re-running `workbuddy-t3 install` so the copied T3 wrapper is updated.
 
 ## 0.3.1 - 2026-12-09

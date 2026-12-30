@@ -17,7 +17,7 @@ WorkBuddy Subagent Bridge 是一个本地 ACP/MCP 桥接器：
 - 让同一 WorkBuddy 会话持续接收反馈，完成“分派—执行—验收—修订”流程。
 - 在 T3 Code 中把 WorkBuddy 作为 provider 使用，保留模型选择、Thinking 和权限审批。
 
-当前版本为 `0.4.0`。已在 Windows 上核对 WorkBuddy 5.13.2 / CodeBuddy CLI 2.185.0，并在隔离用户目录中验证：无令牌首次登录可以启动、约 2–4 秒输出登录入口链接、超时退出并回收登录子进程；本轮未完成真实账号授权。最近一次完整真实任务验证的环境为 WorkBuddy 5.12.3 / CLI 2.181.0。变更记录见 [CHANGELOG.md](https://github.com/BenjaminNH/workbuddy-subagent-bridge/blob/main/CHANGELOG.md)。
+当前版本为 `0.4.0`。已在 Windows 上验证 WorkBuddy 5.13.2 / CodeBuddy CLI 2.185.0：隔离真实授权签发新 JWT、`doctor` 与 `workbuddy-t3 doctor` 均返回 `valid`、模型发现、真实任务首轮与续聊、报告与执行轨迹、终态保留以及 MCP stdin EOF 退出均通过；T3 Code GUI 与真实服务端 401 未纳入本轮验证。此前已用 WorkBuddy 5.12.3 / CLI 2.181.0 验证完整任务流程。变更记录见 [CHANGELOG.md](https://github.com/BenjaminNH/workbuddy-subagent-bridge/blob/main/CHANGELOG.md)。
 
 ## 安装
 
@@ -41,7 +41,7 @@ workbuddy-subagent login
 
 运行时若凭据已过期或认证被拒绝，Bridge 会停止继续注入该 token 快照，并在错误中提示重新执行 `workbuddy-subagent login`（T3 场景为 `workbuddy-t3 login`）。`doctor` 与 `workbuddy-t3 doctor` 的 `auth` 会区分 `missing`、`expired`、`unknown`、`valid`（本地未过期），并在输出中给出 `expiresAt` 与处理建议；`unknown` 表示不透明 token 无法在本地解析过期时间，或凭据文件格式异常（此时 `ok` 为 `false`）。
 
-当前验证环境：WorkBuddy 5.13.2、CodeBuddy CLI 2.185.0、Node.js 24.22.1。本轮已核对 CLI 版本、版本化 CLI 路径、隔离首次登录入口链接输出和超时/退出清理；真实账号授权与完整任务链路由用户按下方步骤在真机完成。历史上已用 WorkBuddy 5.12.3 完成 `plan` 任务、`default` 权限审批（Write/Edit）、文件写入、`session_send` 修订和报告读取。
+当前验证环境：WorkBuddy 5.13.2、CodeBuddy CLI 2.185.0、Node.js 24.22.1。已在隔离环境验证真实账号授权签发新 JWT、双 `doctor` 认证状态为 `valid`、模型发现、真实任务执行与 `session_send` 续聊、报告、`trace`、终态保留和 MCP stdin EOF 退出；T3 Code GUI 与真实服务端 401 未验证。此前已在 WorkBuddy 5.12.3 完成 `plan` 任务、`default` 权限审批（Write/Edit）、文件写入、`session_send` 修订和报告读取。
 
 ### 交由 Agent 安装
 
