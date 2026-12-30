@@ -73,7 +73,7 @@ workbuddy-subagent doctor
 npm install
 npm run build
 npm pack
-npm install -g .\workbuddy-subagent-bridge-0.3.1.tgz
+npm install -g .\workbuddy-subagent-bridge-0.4.0.tgz
 workbuddy-subagent doctor
 ~~~
 
