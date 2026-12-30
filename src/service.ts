@@ -12,6 +12,7 @@ import {
   type AcpServerRequest,
   type AcpUpdate
 } from "./acp-client.js";
+import { invalidateStoredAuthSnapshot } from "./auth-store.js";
 import { defaultCliPath } from "./doctor.js";
 import { logEvent } from "./logger.js";
 import { defaultCatalogModelId, defaultProductConfigPath, readFullModelCatalog, readLiveModelCatalog } from "./model-catalog.js";
@@ -240,6 +241,7 @@ export class BridgeService {
     } catch (error) {
       if (client) {
         this.clients.delete(task.taskId);
+        this.rejectPermissionWaiters(task.taskId, error instanceof Error ? error : new Error(String(error)));
         await client.close();
       }
       const rawMessage = error instanceof Error ? error.message : String(error);
@@ -506,10 +508,30 @@ export class BridgeService {
       const authentication = error instanceof PromptRefusedError || isAuthenticationFailure(undefined, raw);
       if (authentication) {
         const message = withLoginHint(raw);
-        this.clients.delete(task.taskId);
-        await client.close();
-        await this.registry.update(task.taskId, { status: "failed", lastError: message, submitted: false });
+        await this.releaseTaskClient(task.taskId, client, new Error(message));
+        await this.registry.update(task.taskId, {
+          status: "failed",
+          lastError: message,
+          submitted: false,
+          pendingPermissions: undefined
+        });
         if (!(error instanceof PromptRefusedError)) throw new Error(message);
+      }
+      if (error instanceof AcpError && error.timeout) {
+        await this.releaseTaskClient(task.taskId, client, error);
+        const current = await this.registry.get(task.taskId);
+        if (
+          current &&
+          current.status !== "cancelled" &&
+          current.status !== "completed" &&
+          current.status !== "failed" &&
+          current.status !== "uncertain"
+        ) {
+          await this.registry.update(task.taskId, { status: "uncertain", lastError: raw, pendingPermissions: undefined });
+        } else if (current?.pendingPermissions?.length) {
+          await this.registry.update(task.taskId, { pendingPermissions: undefined });
+        }
+        throw error;
       }
       const current = await this.registry.get(task.taskId);
       if (
@@ -769,6 +791,12 @@ export class BridgeService {
     }
   }
 
+  private async releaseTaskClient(taskId: string, client: AcpClient, error: Error): Promise<void> {
+    if (this.clients.get(taskId) === client) this.clients.delete(taskId);
+    this.rejectPermissionWaiters(taskId, error);
+    await client.close();
+  }
+
   private async withTaskLock<T>(taskId: string, operation: () => Promise<T>): Promise<T> {
     const previous = this.taskQueues.get(taskId) ?? Promise.resolve();
     let release!: () => void;
@@ -803,7 +831,7 @@ export class BridgeService {
       return true;
     } catch (error) {
       const raw = error instanceof Error ? error.message : String(error);
-      if (!isDefinitelyUnsupportedConfigError(error)) {
+      if (!isDefinitelyUnsupportedConfigError(error, configId)) {
         const message = isAuthenticationFailure(undefined, raw) ? withLoginHint(raw) : raw;
         throw new SessionConfigError(`WorkBuddy failed to set ${configId}=${value}: ${message}`);
       }
@@ -837,6 +865,8 @@ export class BridgeService {
     task.contextWindowSource = undefined;
     await this.registry.put(task);
     await this.registry.update(task.taskId, { status: "running", submitted: true, lastError: preflightError });
+    const childEnv = codebuddyChildEnv(this.productConfigPath);
+    const injectedToken = childEnv.CODEBUDDY_AUTH_TOKEN;
     let stdout = "";
     let stderr = "";
     try {
@@ -858,7 +888,7 @@ export class BridgeService {
           cwd: task.cwd,
           timeout: 30 * 60 * 1000,
           maxBuffer: 10 * 1024 * 1024,
-          env: codebuddyChildEnv(this.productConfigPath)
+          env: childEnv
         }
       );
       stdout = commandResult.stdout;
@@ -868,8 +898,9 @@ export class BridgeService {
       stdout = typeof failure.stdout === "string" ? failure.stdout : "";
       stderr = typeof failure.stderr === "string" ? failure.stderr : "";
       const parsedStdout = parseCliOutput(stdout);
-      const authDetail = cliAuthenticationDetail(stdout, `${stderr}\n${failure.message}`, parsedStdout, true);
+      const authDetail = cliAuthenticationDetail(`${stderr}\n${failure.message}`, parsedStdout, true);
       if (authDetail) {
+        invalidateStoredAuthSnapshot(injectedToken);
         const message = cliAuthenticationMessage(authDetail, preflightError);
         await this.registry.update(task.taskId, { status: "failed", submitted: false, lastError: message });
         throw new Error(message);
@@ -886,8 +917,9 @@ export class BridgeService {
       throw new Error(message);
     }
     const parsed = parseCliOutput(stdout);
-    const authDetail = cliAuthenticationDetail(stdout, stderr, parsed, false);
+    const authDetail = cliAuthenticationDetail(stderr, parsed, false);
     if (authDetail) {
+      invalidateStoredAuthSnapshot(injectedToken);
       const message = cliAuthenticationMessage(authDetail, preflightError);
       await this.registry.update(task.taskId, { status: "failed", submitted: false, lastError: message });
       throw new Error(message);
@@ -1050,18 +1082,28 @@ function parseCliOutput(raw: string): CliOutput {
 }
 
 function cliAuthenticationDetail(
-  stdout: string,
   stderr: string,
   parsed: CliOutput,
   processFailed: boolean
 ): string | undefined {
-  const combined = [parsed.error, parsed.text, stderr, stdout].filter(Boolean).join("\n");
-  if (!isAuthenticationFailure(undefined, combined)) return undefined;
   const text = parsed.text.trim();
-  if (parsed.isError) return parsed.error || text || "Authentication required";
-  if (text.length === 0) return "Authentication required";
-  if (processFailed) return parsed.error || text || "Authentication required";
-  if (/^authentication required\b/i.test(text)) return text;
+  if (processFailed) {
+    const evidence = [parsed.error, stderr, text].filter(Boolean).join("\n");
+    if (!isAuthenticationFailure(undefined, evidence)) return undefined;
+    if (parsed.error?.trim()) return parsed.error.trim();
+    const stderrLine = stderr.trim().split(/\r?\n/)[0]?.trim();
+    if (stderrLine) return stderrLine;
+    return isAuthenticationFailure(undefined, text) ? text.slice(0, 120) : "Authentication required";
+  }
+  if (parsed.isError || parsed.error) {
+    const evidence = [parsed.error, parsed.isError ? text : "", stderr].filter(Boolean).join("\n");
+    if (!isAuthenticationFailure(undefined, evidence)) return undefined;
+    return parsed.error?.trim() || (isAuthenticationFailure(undefined, text) ? text.slice(0, 120) : "") || "Authentication required";
+  }
+  if (text.length === 0 && isAuthenticationFailure(undefined, stderr)) {
+    if (/authentication required/i.test(stderr)) return "Authentication required";
+    return stderr.trim().split(/\r?\n/)[0]?.trim() || "Authentication required";
+  }
   return undefined;
 }
 
@@ -1074,20 +1116,27 @@ function cliAuthenticationMessage(detail: string, preflightError?: string): stri
   return preflightError ? `ACP preflight failed: ${preflightError}; one-shot CLI: ${hinted}` : hinted;
 }
 
-function isDefinitelyUnsupportedConfigError(error: unknown): boolean {
+const CONFIG_FAILURE_PATTERN = /\btimed?\s*out\b|\btimeout\b|\bnetwork\b|fetch failed|\beconn\w*\b|\benotfound\b|\besock\w*\b|\bsocket\b|\bconnection\b|\bdisconnect\w*\b|\bclosed\b|\bexited\b|\bprotocol\b|\bjson\b|parse error|\binternal error\b|\bserver error\b|\bunauthorized\b|\bauthentication\b|\b401\b|\b403\b|\b429\b|rate limit|\b5\d\d\b|stdin write failed|acp process|client is closed/i;
+const CONFIG_UNSUPPORTED_PATTERN = /\bunsupported\b|\bnot supported\b|\bdoes not support\b|\bnot available\b|\bnot settable\b|\bcannot be set\b|\bcannot set\b|\bunknown (?:config|option|parameter|setting|field)\b|\binvalid\b(?=.*\b(?:value|option|parameter|setting|field)\b)|\bout of range\b|\bmust be one of\b|\bnot implemented\b/i;
+
+function isDefinitelyUnsupportedConfigError(error: unknown, configId: string): boolean {
+  const raw = error instanceof Error ? error.message : String(error);
+  const lower = raw.toLowerCase();
   const code = error instanceof AcpError ? error.code : undefined;
-  const message = error instanceof Error ? error.message : String(error);
-  const lower = message.toLowerCase();
+  const method = error instanceof AcpError ? error.method : undefined;
   if (error instanceof AcpError && error.timeout) return false;
-  if (code === -32602 || code === -32601 || code === "-32602" || code === "-32601") return true;
-  if (
-    /timed out|timeout|network|fetch failed|econn|enotfound|socket|connection|disconnect|closed|exited|process|parse|json|protocol|internal error|server error|unauthorized|authentication|\b401\b|\b403\b|\b429\b|rate limit|5\d\d/.test(
-      lower
-    )
-  ) {
+  if (isAuthenticationFailure(code, raw)) return false;
+  if (CONFIG_FAILURE_PATTERN.test(lower)) return false;
+  if (code === -32700 || code === -32600 || code === -32603 || code === "-32700" || code === "-32600" || code === "-32603") {
     return false;
   }
-  return /\bunsupported\b|\bnot supported\b|unknown config|invalid config|invalid .*value|value .*invalid|invalid .*option|unknown option|unrecognized|no such config|cannot be set|not settable|cannot set|does not support|not available|invalid params|method not found/.test(
-    lower
-  );
+  const isConfigMethod = method === "session/set_config_option";
+  if (/\bmethod not found\b|\bunknown method\b|\bmethod\b.*\b(?:not supported|unsupported|not implemented)\b/.test(lower)) {
+    return isConfigMethod;
+  }
+  if (code === -32601 || code === "-32601") return false;
+  const target = configId.toLowerCase();
+  const mentionsConfig = lower.includes(target) || /\bconfig(?:uration)?\b/.test(lower) || /\bthought_level\b|\bcontext_window\b|\bsession\/set_config_option\b/.test(lower);
+  if (!mentionsConfig) return false;
+  return CONFIG_UNSUPPORTED_PATTERN.test(lower);
 }

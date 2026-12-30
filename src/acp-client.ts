@@ -7,6 +7,7 @@ import { isRecord, textFromContent } from "./utils.js";
 
 export const DEFAULT_ACP_REQUEST_TIMEOUT_MS = 5000;
 export const DEFAULT_ACP_CANCEL_TIMEOUT_MS = 3000;
+export const DEFAULT_ACP_PROMPT_TIMEOUT_MS = 30 * 60 * 1000;
 const AUTH_ENV_PATTERN = /^(?:CODEBUDDY|WORKBUDDY)_.*(?:TOKEN|API_KEY|SECRET|PASSWORD|CREDENTIAL)/i;
 const STRIPPED_ENV_KEYS = [
   "ACC_PRODUCT_CONFIG_PATH",
@@ -222,10 +223,16 @@ export class AcpClient {
 
   async prompt(sessionId: string, message: string): Promise<{ text: string; updates: AcpUpdate[] }> {
     this.updates.length = 0;
-    const result = await this.request("session/prompt", {
-      sessionId,
-      prompt: [{ type: "text", text: message }]
-    });
+    let result: unknown;
+    try {
+      result = await this.request("session/prompt", {
+        sessionId,
+        prompt: [{ type: "text", text: message }]
+      });
+    } catch (error) {
+      if (error instanceof AcpError && error.timeout) void this.close().catch(() => undefined);
+      throw error;
+    }
     if (isRecord(result) && result.stopReason === "refusal") {
       const error = refusalError(result);
       if (isAuthenticationFailure(undefined, error.message)) this.invalidateAuth();
@@ -310,7 +317,12 @@ export class AcpClient {
 
   private timeoutFor(method: string): number {
     if (method === "authenticate") return 0;
-    if (method === "session/prompt") return this.options.promptTimeoutMs ?? 0;
+    if (method === "session/prompt") {
+      const configured = this.options.promptTimeoutMs;
+      return typeof configured === "number" && Number.isFinite(configured) && configured > 0
+        ? configured
+        : DEFAULT_ACP_PROMPT_TIMEOUT_MS;
+    }
     if (method === "session/cancel") {
       return this.options.cancelTimeoutMs ?? this.options.requestTimeoutMs ?? DEFAULT_ACP_CANCEL_TIMEOUT_MS;
     }

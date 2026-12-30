@@ -372,6 +372,10 @@ function usageDedupKeys(entry: Record<string, unknown>, numbers: RawUsageNumbers
   addId(entry.messageId);
   if (entry.type === "message") addId(entry.id);
   if (ids.size > 0) return [...ids].map((id) => `id:${id}`);
+  const callId = [providerData?.callId, entry.callId, message?.callId, entry.toolCallId, message?.toolCallId]
+    .find((value): value is string => typeof value === "string" && value.trim().length > 0)
+    ?.trim();
+  if (callId) return [`call:${callId}`];
   const role = typeof message?.role === "string"
     ? message.role
     : typeof entry.role === "string"
@@ -430,8 +434,9 @@ export function parseSessionJsonl(content: string): ParsedSessionTrace {
     const numbers = extractUsageNumbers(entry);
     if (!numbers) return;
     const dedupKeys = usageDedupKeys(entry, numbers);
-    if (dedupKeys.some((key) => seenUsageKeys.has(key))) return;
+    const duplicate = dedupKeys.some((key) => seenUsageKeys.has(key));
     for (const key of dedupKeys) seenUsageKeys.add(key);
+    if (duplicate) return;
     inputTokens += numbers.inputTokens;
     outputTokens += numbers.outputTokens;
     cacheReadTokens += numbers.cacheReadTokens;
