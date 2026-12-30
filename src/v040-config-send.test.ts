@@ -271,3 +271,50 @@ describe("PR #2 regression: default model, reasoningEffort and contextWindow con
     });
   });
 });
+
+describe("v0.4.0 environment-default config error classification", () => {
+  const propagationCases = [
+    { label: "protocol error with -32602", configId: "thought_level", env: { WORKBUDDY_DEFAULT_REASONING_EFFORT: "high" }, code: -32602, message: "protocol error" },
+    { label: "generic invalid params with -32602", configId: "thought_level", env: { WORKBUDDY_DEFAULT_REASONING_EFFORT: "high" }, code: -32602, message: "Invalid params" },
+    { label: "service not available with -32602", configId: "thought_level", env: { WORKBUDDY_DEFAULT_REASONING_EFFORT: "high" }, code: -32602, message: "service not available" },
+    { label: "service not available without -32602", configId: "thought_level", env: { WORKBUDDY_DEFAULT_REASONING_EFFORT: "high" }, code: -32000, message: "service not available" },
+    { label: "protocol error for contextWindow", configId: "context_window", env: { WORKBUDDY_DEFAULT_CONTEXT_WINDOW: "1000000" }, code: -32602, message: "protocol error" }
+  ];
+
+  it.each(propagationCases)("propagates $label", async ({ configId, env, code, message }) => {
+    await withIsolatedEnv(env, async (environment) => {
+      const errors = JSON.stringify({ [configId]: { code, message } });
+      const { service } = await fixture(environment, errors);
+      try {
+        const outcome = await resultWithin(
+          service.start({ cwd: environment.root, prompt: "run", modelId: "model-default", backend: "acp", waitForCompletion: true }),
+          4000
+        );
+        expect(outcome.status).toBe("rejected");
+        if (outcome.status === "rejected") {
+          const reported = outcome.error instanceof Error ? outcome.error.message : String(outcome.error);
+          expect(reported.toLowerCase()).toContain(message.toLowerCase());
+        }
+        const task = (await service.listTasks())[0]!;
+        expect(task.status).toBe("failed");
+        expect((task.lastError ?? "").toLowerCase()).toContain(message.toLowerCase());
+      } finally {
+        for (const task of await service.listTasks()) await service.close(task.taskId).catch(() => undefined);
+      }
+    });
+  });
+
+  it("skips an environment-default config only for a confirmed unsupported option", async () => {
+    await withIsolatedEnv({ WORKBUDDY_DEFAULT_REASONING_EFFORT: "high" }, async (environment) => {
+      const errors = JSON.stringify({ thought_level: { code: -32602, message: "Unsupported config option: thought_level" } });
+      const { service } = await fixture(environment, errors);
+      try {
+        const started = await service.start({ cwd: environment.root, prompt: "run", modelId: "model-default", backend: "acp", waitForCompletion: true });
+        expect(started.text).toBe("model-default|unset|unset");
+        expect(started.task.reasoningEffort).toBeUndefined();
+      } finally {
+        for (const task of await service.listTasks()) await service.close(task.taskId).catch(() => undefined);
+      }
+    });
+  });
+});

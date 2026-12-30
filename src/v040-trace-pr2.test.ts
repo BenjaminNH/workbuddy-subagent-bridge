@@ -116,6 +116,53 @@ describe("PR #2 regression: session trace and usage", () => {
     expect(parsed.usage.cacheReadTokens).toBe(20);
   });
 
+  it.each([
+    ["only A, then A+B, then only B", ["A", "AB", "B"]],
+    ["only B, then A+B, then only A", ["B", "AB", "A"]],
+    ["A+B first, then only A and only B", ["AB", "A", "B"]]
+  ])("deduplicates usage message aliases in order %s", (_label, order) => {
+    const usage = { input_tokens: 100, output_tokens: 10, cache_read_input_tokens: 20 };
+    const lines = order.map((kind, index) => JSON.stringify({
+      type: "function_call",
+      timestamp: 1700000000000 + index,
+      callId: `call-${kind}-${index}`,
+      name: "Bash",
+      arguments: JSON.stringify({ command: `cmd-${index}` }),
+      providerData: kind === "A" || kind === "AB" ? { messageId: "alias-a" } : {},
+      message: {
+        ...(kind === "B" || kind === "AB" ? { id: "alias-b" } : {}),
+        usage
+      }
+    }));
+
+    const parsed = parseSessionJsonl(lines.join("\n"));
+
+    expect(parsed.usage.apiCalls).toBe(1);
+    expect(parsed.usage.inputTokens).toBe(100);
+    expect(parsed.usage.outputTokens).toBe(10);
+    expect(parsed.usage.cacheReadTokens).toBe(20);
+  });
+
+  it("keeps independent no-message-id calls with different callIds and identical usage", () => {
+    const usage = { input_tokens: 100, output_tokens: 10, cache_read_input_tokens: 20 };
+    const line = (callId: string, index: number): string => JSON.stringify({
+      type: "function_call",
+      timestamp: 1700000000000 + index,
+      callId,
+      name: "Bash",
+      arguments: JSON.stringify({ command: "same-command" }),
+      message: { usage }
+    });
+    const sample = [line("call-alpha", 0), line("call-beta", 1), line("call-alpha", 2)].join("\n");
+
+    const parsed = parseSessionJsonl(sample);
+
+    expect(parsed.usage.apiCalls).toBe(2);
+    expect(parsed.usage.inputTokens).toBe(200);
+    expect(parsed.usage.outputTokens).toBe(20);
+    expect(parsed.usage.cacheReadTokens).toBe(40);
+  });
+
   it("clamps cacheHitRate to at most 1 across provider usage conventions", () => {
     expect(computeCacheHitRate(100, 250)).toBeLessThanOrEqual(1);
     expect(computeCacheHitRate(100, 250)).toBeGreaterThanOrEqual(0);

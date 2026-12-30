@@ -1,8 +1,10 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { AcpClient } from "./acp-client.js";
+import { BridgeService } from "./service.js";
+import { TaskRegistry } from "./task-registry.js";
 import { isRecord } from "./utils.js";
 import {
   killProcessTree,
@@ -55,6 +57,37 @@ input.on("line", (line) => {
 setInterval(() => {}, 1000);
 `;
 
+const silentPromptCli = String.raw`import fs from "node:fs";
+import readline from "node:readline";
+const output = (value) => process.stdout.write(JSON.stringify(value) + "\n");
+const input = readline.createInterface({ input: process.stdin });
+input.on("line", (line) => {
+  const request = JSON.parse(line);
+  if (request.method === "initialize") output({ jsonrpc: "2.0", id: request.id, result: { protocolVersion: 1 } });
+  else if (request.method === "session/new") output({ jsonrpc: "2.0", id: request.id, result: { sessionId: "prompt-timeout-session" } });
+  else if (request.method === "session/load") output({ jsonrpc: "2.0", id: request.id, result: {} });
+  else if (request.method === "session/prompt") {
+    if (process.env.FAKE_PROMPT_MARKER_FILE) fs.writeFileSync(process.env.FAKE_PROMPT_MARKER_FILE, String(request.id), "utf8");
+    if (process.env.FAKE_PROMPT_COUNT_FILE) fs.appendFileSync(process.env.FAKE_PROMPT_COUNT_FILE, "1\n");
+  } else if (request.method === "session/cancel") {
+    output({ jsonrpc: "2.0", id: request.id, result: {} });
+  } else if (request.method === "_codebuddy.ai/getUserInfo") {
+    output({ jsonrpc: "2.0", id: request.id, result: { userInfo: { userName: "fresh" } } });
+  }
+});
+setInterval(() => {}, 1000);
+`;
+
+async function waitForFileWithoutTimers(path: string, timeoutMs = 3000): Promise<string> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const content = await readFile(path, "utf8").catch(() => "");
+    if (content.length > 0) return content;
+    if (Date.now() >= deadline) throw new Error(`Timed out waiting for ${path}`);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+}
+
 const mcpFakeCli = String.raw`import { spawn } from "node:child_process";
 import fs from "node:fs";
 import readline from "node:readline";
@@ -76,6 +109,73 @@ setInterval(() => {}, 1000);
 `;
 
 describe("v0.4.0 bounded ACP requests", () => {
+  it("bounds the default session/prompt timeout for a live silent CLI and keeps the client usable", async () => {
+    await withIsolatedEnv({}, async (environment) => {
+      const cliPath = await writeFakeCli(environment.root, "silent-prompt-cli", silentPromptCli);
+      const client = await AcpClient.start({ cliPath, cwd: environment.root, permissionMode: "plan" });
+      try {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        const promptPromise = client.prompt("prompt-timeout-session", "long running prompt");
+        let settled = false;
+        promptPromise.then(() => { settled = true; }, () => { settled = true; });
+        await vi.advanceTimersByTimeAsync(5 * 60_000);
+        expect(settled).toBe(false);
+        await vi.advanceTimersByTimeAsync(24 * 60 * 60_000);
+        vi.useRealTimers();
+        const outcome = await resultWithin(promptPromise, 1000);
+        expect(outcome.status).toBe("rejected");
+        if (outcome.status === "rejected") {
+          expect(outcome.error instanceof Error ? outcome.error.message : String(outcome.error)).toMatch(/timed?\s*out|timeout|超时/i);
+        }
+        const info = await resultWithin(client.getUserInfo(), 1000);
+        expect(info.status).toBe("fulfilled");
+        if (info.status === "fulfilled") expect(info.value).toEqual({ userInfo: { userName: "fresh" } });
+      } finally {
+        vi.useRealTimers();
+        await client.close().catch(() => undefined);
+      }
+    });
+  });
+
+  it("marks a submitted task uncertain after the default prompt timeout and refuses replay", async () => {
+    await withIsolatedEnv({}, async (environment) => {
+      const markerPath = join(environment.root, "prompt.marker");
+      const countPath = join(environment.root, "prompt.count");
+      process.env.FAKE_PROMPT_MARKER_FILE = markerPath;
+      process.env.FAKE_PROMPT_COUNT_FILE = countPath;
+      const cliPath = await writeFakeCli(environment.root, "silent-prompt-service-cli", silentPromptCli);
+      const registry = new TaskRegistry(join(environment.root, "tasks.json"));
+      const service = new BridgeService(registry, cliPath, null, [environment.projectsRoot]);
+      try {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        const started = await service.start({ cwd: environment.root, prompt: "long task", modelId: "model-default" });
+        const taskId = started.task.taskId;
+        await waitForFileWithoutTimers(markerPath);
+        await vi.advanceTimersByTimeAsync(5 * 60_000);
+        expect((await service.status(taskId)).status).toBe("running");
+        await vi.advanceTimersByTimeAsync(24 * 60 * 60_000);
+        vi.useRealTimers();
+        const timedOut = await waitFor(async () => {
+          const task = await service.status(taskId);
+          return task.status === "uncertain" ? task : undefined;
+        }, 2000);
+        expect(timedOut.lastError).toMatch(/timed?\s*out|timeout|超时/i);
+        expect((await readFile(countPath, "utf8")).trim()).toBe("1");
+
+        const replay = await resultWithin(service.send({ taskId, message: "replay" }), 1000);
+        expect(replay.status).toBe("rejected");
+        if (replay.status === "rejected") {
+          expect(replay.error instanceof Error ? replay.error.message : String(replay.error)).toMatch(/uncertain/i);
+        }
+        expect((await readFile(countPath, "utf8")).trim()).toBe("1");
+      } finally {
+        vi.useRealTimers();
+        for (const task of await service.listTasks()) await service.close(task.taskId).catch(() => undefined);
+        await service.shutdown().catch(() => undefined);
+      }
+    });
+  }, 10_000);
+
   it("rejects a silent initialize handshake within the timeout and terminates the child", async () => {
     await withIsolatedEnv({}, async (environment) => {
       const pidPath = join(environment.root, "handshake.pid");

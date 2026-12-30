@@ -3,6 +3,7 @@ import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { codebuddyChildEnv } from "./acp-client.js";
+import { saveStoredAuth } from "./auth-store.js";
 import { login } from "./login.js";
 import { runDoctor } from "./doctor.js";
 import { runT3Doctor } from "./t3-doctor.js";
@@ -73,6 +74,44 @@ input.on("line", (line) => {
   if (request.method === "initialize") output({ jsonrpc: "2.0", id: request.id, result: { protocolVersion: 1 } });
   else if (request.method === "session/new") output({ jsonrpc: "2.0", id: request.id, result: { sessionId: "doctor-session", models: { availableModels: [{ modelId: "model-default", name: "Default" }] } } });
 });
+`;
+
+const fallbackAuthCli = String.raw`import fs from "node:fs";
+import readline from "node:readline";
+const output = (value) => process.stdout.write(JSON.stringify(value) + "\n");
+if (process.argv.includes("-p")) {
+  const mode = process.env.FAKE_CLI_FAILURE_MODE;
+  if (mode === "success-empty-401") {
+    process.stderr.write("HTTP 401 Unauthorized\n");
+    output({ result: "" });
+  } else if (mode === "nonzero-empty-auth") {
+    process.stderr.write("Authentication required. Please sign in with workbuddy-subagent login.\n");
+    output({ result: "" });
+    process.exitCode = 1;
+  } else if (mode === "normal-report-401") {
+    output({ result: "Handled the HTTP 401 retry and completed the report." });
+  } else {
+    process.exitCode = 2;
+  }
+} else {
+  const observedPath = process.env.FAKE_OBSERVED_ENV_FILE;
+  if (observedPath) {
+    const tokenPresent = Object.prototype.hasOwnProperty.call(process.env, "CODEBUDDY_AUTH_TOKEN");
+    fs.writeFileSync(observedPath, JSON.stringify({
+      callId: process.env.FAKE_CALL_ID ?? null,
+      tokenPresent,
+      token: typeof process.env.CODEBUDDY_AUTH_TOKEN === "string" ? process.env.CODEBUDDY_AUTH_TOKEN : null
+    }), "utf8");
+  }
+  const input = readline.createInterface({ input: process.stdin });
+  input.on("line", (line) => {
+    const request = JSON.parse(line);
+    if (request.method === "initialize") output({ jsonrpc: "2.0", id: request.id, result: { protocolVersion: 1 } });
+    else if (request.method === "session/new") output({ jsonrpc: "2.0", id: request.id, result: { sessionId: "fallback-auth-session" } });
+    else if (request.method === "session/load") output({ jsonrpc: "2.0", id: request.id, result: {} });
+    else if (request.method === "session/prompt") output({ jsonrpc: "2.0", id: request.id, result: { content: [{ type: "text", text: "ACP_OK" }] } });
+  });
+}
 `;
 
 const fakeTaskCli = String.raw`import fs from "node:fs";
@@ -385,6 +424,123 @@ describe("v0.4.0 runtime token snapshot handling", () => {
         for (const task of await service.listTasks()) {
           await service.close(task.taskId).catch(() => undefined);
         }
+      }
+    });
+  });
+});
+
+describe("v0.4.0 CLI fallback authentication snapshot handling", () => {
+  it.each([
+    ["successful exit with empty body and 401", "success-empty-401"],
+    ["non-zero exit with empty body and auth refusal", "nonzero-empty-auth"]
+  ])("invalidates the rejected token snapshot after %s and accepts a new snapshot", async (_label, mode) => {
+    await withIsolatedEnv({}, async (environment) => {
+      const originalToken = jwtExpiringIn(3600);
+      await saveStoredAuth({ token: originalToken, methodId: "internal" });
+      process.env.FAKE_CLI_FAILURE_MODE = mode;
+      const cliPath = await writeFakeCli(environment.root, "fallback-auth-cli", fallbackAuthCli);
+      const registry = new TaskRegistry(join(environment.root, "tasks.json"));
+      const service = new BridgeService(registry, cliPath, null, [environment.projectsRoot]);
+      try {
+        const failure = await resultWithin(
+          service.start({ cwd: environment.root, prompt: "run once", modelId: "model-default", backend: "cli", waitForCompletion: true }),
+          4000
+        );
+        expect(failure.status).toBe("rejected");
+        const tasksAfterFailure = await service.listTasks();
+        expect(tasksAfterFailure).toHaveLength(1);
+        const failedTask = tasksAfterFailure[0]!;
+        expect(failedTask.backend).toBe("cli");
+        expect(failedTask.status).toBe("failed");
+        expect(failedTask.lastError).toMatch(/authentication required|401/i);
+        expect(failedTask.lastError).toMatch(/login|登录/i);
+        expect(service.hasReport(failedTask.taskId)).toBe(false);
+
+        const afterFailurePath = join(environment.root, "after-cli-failure.observed.json");
+        process.env.FAKE_OBSERVED_ENV_FILE = afterFailurePath;
+        process.env.FAKE_CALL_ID = "after-cli-failure";
+        const afterFailure = await service.start({
+          cwd: environment.root,
+          prompt: "check token after failure",
+          modelId: "model-default",
+          backend: "acp",
+          waitForCompletion: true
+        });
+        expect(afterFailure.text).toBe("ACP_OK");
+        expect(await readLaunchObservation(afterFailurePath)).toEqual({
+          callId: "after-cli-failure",
+          tokenPresent: false,
+          token: null
+        });
+
+        const replacementToken = jwtExpiringIn(3600);
+        await saveStoredAuth({ token: replacementToken, methodId: "internal" });
+        const afterReloginPath = join(environment.root, "after-relogin.observed.json");
+        process.env.FAKE_OBSERVED_ENV_FILE = afterReloginPath;
+        process.env.FAKE_CALL_ID = "after-relogin";
+        const afterRelogin = await service.start({
+          cwd: environment.root,
+          prompt: "check replacement token",
+          modelId: "model-default",
+          backend: "acp",
+          waitForCompletion: true
+        });
+        expect(afterRelogin.text).toBe("ACP_OK");
+        expect(await readLaunchObservation(afterReloginPath)).toEqual({
+          callId: "after-relogin",
+          tokenPresent: true,
+          token: replacementToken
+        });
+      } finally {
+        for (const task of await service.listTasks()) {
+          await service.close(task.taskId).catch(() => undefined);
+        }
+        await service.shutdown().catch(() => undefined);
+      }
+    });
+  });
+
+  it("keeps a normal CLI report mentioning 401 and does not invalidate the snapshot", async () => {
+    await withIsolatedEnv({}, async (environment) => {
+      const token = jwtExpiringIn(3600);
+      await saveStoredAuth({ token, methodId: "internal" });
+      process.env.FAKE_CLI_FAILURE_MODE = "normal-report-401";
+      const cliPath = await writeFakeCli(environment.root, "normal-report-cli", fallbackAuthCli);
+      const registry = new TaskRegistry(join(environment.root, "tasks.json"));
+      const service = new BridgeService(registry, cliPath, null, [environment.projectsRoot]);
+      try {
+        const normal = await service.start({
+          cwd: environment.root,
+          prompt: "normal report",
+          modelId: "model-default",
+          backend: "cli",
+          waitForCompletion: true
+        });
+        expect(normal.task.status).toBe("awaiting_review");
+        expect(normal.text).toContain("401");
+        expect(service.hasReport(normal.task.taskId)).toBe(true);
+
+        const observedPath = join(environment.root, "after-normal-report.observed.json");
+        process.env.FAKE_OBSERVED_ENV_FILE = observedPath;
+        process.env.FAKE_CALL_ID = "after-normal-report";
+        const afterNormal = await service.start({
+          cwd: environment.root,
+          prompt: "check token after normal report",
+          modelId: "model-default",
+          backend: "acp",
+          waitForCompletion: true
+        });
+        expect(afterNormal.text).toBe("ACP_OK");
+        expect(await readLaunchObservation(observedPath)).toEqual({
+          callId: "after-normal-report",
+          tokenPresent: true,
+          token
+        });
+      } finally {
+        for (const task of await service.listTasks()) {
+          await service.close(task.taskId).catch(() => undefined);
+        }
+        await service.shutdown().catch(() => undefined);
       }
     });
   });
