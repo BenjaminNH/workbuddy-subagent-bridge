@@ -1116,8 +1116,8 @@ function cliAuthenticationMessage(detail: string, preflightError?: string): stri
   return preflightError ? `ACP preflight failed: ${preflightError}; one-shot CLI: ${hinted}` : hinted;
 }
 
-const CONFIG_FAILURE_PATTERN = /\btimed?\s*out\b|\btimeout\b|\bnetwork\b|fetch failed|\beconn\w*\b|\benotfound\b|\besock\w*\b|\bsocket\b|\bconnection\b|\bdisconnect\w*\b|\bclosed\b|\bexited\b|\bprotocol\b|\bjson\b|parse error|\binternal error\b|\bserver error\b|\bunauthorized\b|\bauthentication\b|\b401\b|\b403\b|\b429\b|rate limit|\b5\d\d\b|stdin write failed|acp process|client is closed/i;
-const CONFIG_UNSUPPORTED_PATTERN = /\bunsupported\b|\bnot supported\b|\bdoes not support\b|\bnot available\b|\bnot settable\b|\bcannot be set\b|\bcannot set\b|\bunknown (?:config|option|parameter|setting|field)\b|\binvalid\b(?=.*\b(?:value|option|parameter|setting|field)\b)|\bout of range\b|\bmust be one of\b|\bnot implemented\b/i;
+const CONFIG_FAILURE_PATTERN = /\btimed?\s*out\b|\btimeout\b|\bnetwork\b|fetch failed|\beconn\w*\b|\benotfound\b|\besock\w*\b|\bsocket\b|\bconnection\b|\bdisconnect\w*\b|\bclosed\b|\bexited\b|\bprotocol\b|\bjson\b|parse error|\binternal error\b|\bserver error\b|\bunauthorized\b|\bauthentication\b|\b401\b|\b403\b|\b429\b|rate limit|\b5\d\d\b|stdin write failed|acp process|client is closed|\bnot available\b|\bunavailable\b/i;
+const CONFIG_UNSUPPORTED_PATTERN = /\bunsupported\b|\bnot supported\b|\bdoes not support\b|\bnot settable\b|\bcannot be set\b|\bcannot set\b|\bunknown (?:config|option|parameter|setting|field)\b|\binvalid\b(?=.*\b(?:value|option|parameter|setting|field)\b)|\bout of range\b|\bmust be one of\b|\bnot implemented\b/i;
 
 function isDefinitelyUnsupportedConfigError(error: unknown, configId: string): boolean {
   const raw = error instanceof Error ? error.message : String(error);

@@ -223,16 +223,10 @@ export class AcpClient {
 
   async prompt(sessionId: string, message: string): Promise<{ text: string; updates: AcpUpdate[] }> {
     this.updates.length = 0;
-    let result: unknown;
-    try {
-      result = await this.request("session/prompt", {
-        sessionId,
-        prompt: [{ type: "text", text: message }]
-      });
-    } catch (error) {
-      if (error instanceof AcpError && error.timeout) void this.close().catch(() => undefined);
-      throw error;
-    }
+    const result = await this.request("session/prompt", {
+      sessionId,
+      prompt: [{ type: "text", text: message }]
+    });
     if (isRecord(result) && result.stopReason === "refusal") {
       const error = refusalError(result);
       if (isAuthenticationFailure(undefined, error.message)) this.invalidateAuth();
