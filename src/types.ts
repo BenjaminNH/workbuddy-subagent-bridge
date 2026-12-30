@@ -27,7 +27,9 @@ export interface TaskRecord {
   modelId?: string;
   permissionMode: PermissionMode;
   reasoningEffort?: string;
+  reasoningEffortSource?: "explicit" | "environment";
   contextWindow?: number;
+  contextWindowSource?: "explicit" | "environment";
   status: TaskStatus;
   acceptanceCriteria?: string;
   createdAt: string;

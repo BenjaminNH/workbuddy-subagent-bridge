@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { defaultProductConfigPath, readLiveModelCatalog } from "./model-catalog.js";
 import { defaultCliPath, workbuddyHomeFromCliPath } from "./cli-discovery.js";
-import { readStoredAuthToken } from "./auth-store.js";
+import { authReport, inspectStoredAuth, type AuthReport } from "./auth-store.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -18,7 +18,7 @@ export interface DoctorReport {
   cli: { ok: boolean; path: string; version?: string; error?: string };
   acp: { ok: boolean; transport: "stdio"; error?: string };
   models: { ok: boolean; count?: number; source?: string; error?: string };
-  auth: { ok: boolean; source?: "token-store"; error?: string };
+  auth: AuthReport;
 }
 
 export { defaultCliPath };
@@ -34,7 +34,7 @@ export async function runDoctor(cliPath = defaultCliPath()): Promise<DoctorRepor
     cli: { ok: false, path: cliPath },
     acp: { ok: false, transport: "stdio" },
     models: { ok: false },
-    auth: { ok: false }
+    auth: authReport(inspectStoredAuth(), "token-store")
   };
   try {
     const npm = process.platform === "win32" ? "npm.cmd" : "npm";
@@ -95,9 +95,6 @@ export async function runDoctor(cliPath = defaultCliPath()): Promise<DoctorRepor
   } catch (error) {
     report.acp.error = error instanceof Error ? error.message : String(error);
   }
-  report.auth = readStoredAuthToken()
-    ? { ok: true, source: "token-store" }
-    : { ok: false, error: "Run workbuddy-subagent login" };
   return report;
 }
 

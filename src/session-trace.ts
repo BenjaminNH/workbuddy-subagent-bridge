@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -59,6 +60,19 @@ export interface FindSessionLogOptions {
   env?: NodeJS.ProcessEnv;
 }
 
+interface DiskTraceCacheEntry {
+  mtimeMs: number;
+  size: number;
+  trace: ParsedSessionTrace;
+}
+
+const diskTraceCache = new Map<string, DiskTraceCacheEntry>();
+const MAX_DATE_MS = 8_640_000_000_000_000;
+
+export function clearSessionTraceCache(): void {
+  diskTraceCache.clear();
+}
+
 export function emptyTraceUsage(): TraceUsage {
   return {
     inputTokens: 0,
@@ -70,7 +84,8 @@ export function emptyTraceUsage(): TraceUsage {
 }
 
 export function computeCacheHitRate(inputTokens: number, cacheReadTokens: number): number {
-  return inputTokens > 0 ? cacheReadTokens / inputTokens : 0;
+  if (!Number.isFinite(inputTokens) || !Number.isFinite(cacheReadTokens) || inputTokens <= 0) return 0;
+  return Math.min(1, Math.max(0, cacheReadTokens / inputTokens));
 }
 
 export function defaultSessionProjectRoots(env: NodeJS.ProcessEnv = process.env): string[] {
@@ -107,7 +122,6 @@ export async function findSessionLogPath(
       continue;
     }
 
-    // Check direct child file first in case a layout stores <sessionId>.jsonl directly under projects/.
     const directCandidate = join(root, targetName);
     try {
       const info = await stat(directCandidate);
@@ -116,7 +130,7 @@ export async function findSessionLogPath(
         bestMtimeMs = info.mtimeMs;
       }
     } catch {
-      // Ignore missing file.
+      // Missing candidate files are skipped.
     }
 
     for (const entry of entries) {
@@ -129,10 +143,9 @@ export async function findSessionLogPath(
           bestMtimeMs = info.mtimeMs;
         }
       } catch {
-        // Ignore missing file or transient race.
+        // The log may be rotated between readdir and stat.
       }
     }
-    // Prefer the primary root (.codebuddy) once a valid match is found.
     if (bestPath) return bestPath;
   }
 
@@ -223,7 +236,6 @@ export function summarizeToolInput(
   }
 
   if (args) {
-    // Avoid dumping full file contents if a non-standard key is present.
     const compact: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(args)) {
       if (typeof value === "string" && value.length > MAX_SUMMARY_LENGTH) {
@@ -274,19 +286,28 @@ function summarizeToolOutput(output: unknown, status?: string): string {
 }
 
 function toTimestampMs(value: unknown): number | null {
-  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return Math.abs(value) <= MAX_DATE_MS ? value : null;
+  }
   if (typeof value === "string" && value.trim()) {
-    const asNumber = Number(value);
-    if (Number.isFinite(asNumber) && /^\d+$/.test(value.trim())) return asNumber;
-    const parsed = Date.parse(value);
-    if (Number.isFinite(parsed)) return parsed;
+    const trimmed = value.trim();
+    if (/^\d+$/.test(trimmed)) {
+      const asNumber = Number(trimmed);
+      return Number.isFinite(asNumber) && Math.abs(asNumber) <= MAX_DATE_MS ? asNumber : null;
+    }
+    const parsed = Date.parse(trimmed);
+    return Number.isFinite(parsed) && Math.abs(parsed) <= MAX_DATE_MS ? parsed : null;
   }
   return null;
 }
 
 function formatTimestamp(ms: number | null, fallbackIso: string): string {
-  if (ms === null || !Number.isFinite(ms)) return fallbackIso;
-  return new Date(ms).toISOString();
+  if (ms === null || !Number.isFinite(ms) || Math.abs(ms) > MAX_DATE_MS) return fallbackIso;
+  try {
+    return new Date(ms).toISOString();
+  } catch {
+    return fallbackIso;
+  }
 }
 
 function toNonNegativeNumber(value: unknown): number | undefined {
@@ -337,16 +358,30 @@ function extractUsageNumbers(entry: Record<string, unknown>): RawUsageNumbers | 
   return { inputTokens, outputTokens, cacheReadTokens };
 }
 
-function usageDedupKey(entry: Record<string, unknown>): string | null {
+function usageDedupKeys(entry: Record<string, unknown>, numbers: RawUsageNumbers): string[] {
   const providerData = isRecord(entry.providerData) ? entry.providerData : undefined;
-  if (typeof providerData?.messageId === "string" && providerData.messageId.length > 0) {
-    return `mid:${providerData.messageId}`;
-  }
   const message = isRecord(entry.message) ? entry.message : undefined;
-  if (typeof message?.id === "string" && message.id.length > 0) {
-    return `msg:${message.id}`;
-  }
-  return null;
+  const ids = new Set<string>();
+  const addId = (value: unknown): void => {
+    if (typeof value !== "string") return;
+    const trimmed = value.trim();
+    if (trimmed) ids.add(trimmed);
+  };
+  addId(providerData?.messageId);
+  addId(message?.id);
+  addId(entry.messageId);
+  if (entry.type === "message") addId(entry.id);
+  if (ids.size > 0) return [...ids].map((id) => `id:${id}`);
+  const role = typeof message?.role === "string"
+    ? message.role
+    : typeof entry.role === "string"
+      ? entry.role
+      : null;
+  const content = message?.content ?? entry.content ?? null;
+  const fallback = createHash("sha1")
+    .update(JSON.stringify({ type: entry.type ?? null, role, content, numbers }))
+    .digest("hex");
+  return [`fallback:${fallback}`];
 }
 
 function extractVisibleAssistantText(content: unknown): string {
@@ -394,11 +429,9 @@ export function parseSessionJsonl(content: string): ParsedSessionTrace {
   const recordUsage = (entry: Record<string, unknown>): void => {
     const numbers = extractUsageNumbers(entry);
     if (!numbers) return;
-    const dedup = usageDedupKey(entry);
-    if (dedup) {
-      if (seenUsageKeys.has(dedup)) return;
-      seenUsageKeys.add(dedup);
-    }
+    const dedupKeys = usageDedupKeys(entry, numbers);
+    if (dedupKeys.some((key) => seenUsageKeys.has(key))) return;
+    for (const key of dedupKeys) seenUsageKeys.add(key);
     inputTokens += numbers.inputTokens;
     outputTokens += numbers.outputTokens;
     cacheReadTokens += numbers.cacheReadTokens;
@@ -412,13 +445,11 @@ export function parseSessionJsonl(content: string): ParsedSessionTrace {
     try {
       parsed = JSON.parse(trimmed);
     } catch {
-      // Skip partial/corrupted trailing line gracefully.
       continue;
     }
     if (!isRecord(parsed)) continue;
 
     const type = typeof parsed.type === "string" ? parsed.type : "";
-    // Never include private thinking / reasoning chains in traces.
     if (type === "reasoning" || type === "thinking" || type === "thought") continue;
 
     const tsMs =
@@ -520,7 +551,6 @@ export function parseSessionJsonl(content: string): ParsedSessionTrace {
           : "";
       const contentField = parsed.content ?? (isRecord(parsed.message) ? parsed.message.content : undefined);
 
-      // Compatibility: handle Anthropic-style tool_use / tool_result blocks inside message.content.
       if (Array.isArray(contentField)) {
         for (const block of contentField) {
           if (!isRecord(block)) continue;
@@ -606,15 +636,54 @@ export async function readSessionTraceFromDisk(
       lastEventMs: null
     };
   }
+  let info;
   try {
-    const [content, info] = await Promise.all([readFile(logPath, "utf8"), stat(logPath)]);
+    info = await stat(logPath);
+  } catch {
+    diskTraceCache.delete(logPath);
+    return {
+      logPath,
+      mtimeMs: null,
+      events: [],
+      filesTouched: [],
+      usage: emptyTraceUsage(),
+      lastEventMs: null
+    };
+  }
+  if (!info.isFile()) {
+    diskTraceCache.delete(logPath);
+    return {
+      logPath,
+      mtimeMs: null,
+      events: [],
+      filesTouched: [],
+      usage: emptyTraceUsage(),
+      lastEventMs: null
+    };
+  }
+  const cached = diskTraceCache.get(logPath);
+  if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
+    return {
+      logPath,
+      mtimeMs: info.mtimeMs,
+      ...cached.trace
+    };
+  }
+  try {
+    const content = await readFile(logPath, "utf8");
     const parsed = parseSessionJsonl(content);
+    diskTraceCache.set(logPath, {
+      mtimeMs: info.mtimeMs,
+      size: info.size,
+      trace: parsed
+    });
     return {
       logPath,
       mtimeMs: info.mtimeMs,
       ...parsed
     };
   } catch {
+    diskTraceCache.delete(logPath);
     return {
       logPath,
       mtimeMs: null,
@@ -634,7 +703,10 @@ export function mergeTraceSnapshots(
     return {
       events: disk.events,
       filesTouched: disk.filesTouched,
-      usage: disk.usage,
+      usage: {
+        ...disk.usage,
+        cacheHitRate: computeCacheHitRate(disk.usage.inputTokens, disk.usage.cacheReadTokens)
+      },
       lastEventMs: disk.lastEventMs ?? disk.mtimeMs
     };
   }
@@ -718,7 +790,7 @@ export async function resolveModelPricing(
         matched = live.find((item) => item.modelId === modelId);
       }
     } catch {
-      // Catalog unavailable; degrade gracefully.
+      // Pricing is optional.
     }
   }
   if (matched?.credits) {
