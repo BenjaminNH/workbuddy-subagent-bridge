@@ -31,7 +31,7 @@ WorkBuddy GUI 的登录状态不会传递给独立启动的 CLI。如果用户�
 workbuddy-subagent login
 ~~~
 
-默认使用微信登录；可用 `--method external`、`--method iOA` 或 `--method selfhosted` 选择其他方式。浏览器未自动打开时，命令会打印登录 URL。登录成功后 Bridge 会把 access token 保存到 `%LOCALAPPDATA%\workbuddy-subagent-bridge\auth.json`，供后续 ACP 子进程使用；该文件属于用户凭据，不要共享或提交。
+默认使用微信登录；可用 `--method external`、`--method iOA` 或 `--method selfhosted` 选择其他方式。浏览器未自动打开时，命令会打印登录 URL。登录命令不会复用旧 `auth.json` 或继承父进程令牌；无令牌首次登录应在约 2–4 秒内输出登录入口。默认等待 180 秒，可用 `--timeout <秒>` 或 `WORKBUDDY_LOGIN_TIMEOUT_MS` 调整。登录返回的 JWT 会先校验 `iat` / `exp`，通过后才原子写入 `%LOCALAPPDATA%\workbuddy-subagent-bridge\auth.json`，过期或异常 token 不会覆盖旧文件；该文件属于用户凭据，不要共享或提交。`doctor` 的 `auth.status` 可区分 `missing`、`expired`、`unknown`、`valid`（本地未过期），并显示 `expiresAt` 与建议。
 
 执行：
 
@@ -91,7 +91,7 @@ workbuddy-subagent init --client codex --output .\workbuddy-mcp.json
 2. 能调用 `workbuddy_doctor`；
 3. 能调用 `workbuddy_models`；
 4. 能创建一个最小的只读 `plan` 任务；
-5. 能查询任务状态并读取最终报告。
+5. 能查询任务状态、阅读状态摘要/执行轨迹并读取最终报告。
 
 如果第 4 步返回 `Authentication required`，说明 CLI 尚未登录。此时应停止验证并要求用户先运行 `workbuddy-subagent login`，不要把失败任务当作安装成功。
 

@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.4.0 - 2026-12-30
+
+### Added
+
+- Add `workbuddy_session_trace` and enrich `workbuddy_session_status` / `workbuddy_session_report` with progress, usage, and trace summaries from PR #2 by @liuhengyuan666.
+- Add default configuration environment variables: `WORKBUDDY_DEFAULT_MODEL`, `WORKBUDDY_DEFAULT_REASONING_EFFORT`, and `WORKBUDDY_DEFAULT_CONTEXT_WINDOW`.
+- Add bounded login timeout via `--timeout <seconds>` or `WORKBUDDY_LOGIN_TIMEOUT_MS` (default 180 seconds).
+- Add login guidance and token expiry metadata to `doctor`, `workbuddy-t3 doctor`, and login errors.
+
+### Fixed
+
+- `workbuddy-subagent login` and `workbuddy-t3 login` no longer inject the stored `auth.json` token or inherit `CODEBUDDY_AUTH_TOKEN` / `CODEBUDDY_API_KEY` and similar token environment variables, so first-time tokenless login reaches the WorkBuddy account-scoped login entry and emits its URL in roughly 2–4 seconds.
+- Login waits are bounded and clean up the login child process and process tree on timeout, `Ctrl+C`, or startup interruption.
+- Validate JWT `iat` / `exp` before saving login credentials: reject expired tokens, `iat` in the future, `exp` before `iat`, and abnormal lifetimes; failures leave the existing auth file intact and leave no temporary files. Successful saves replace the file atomically.
+- Stop injecting an expired or invalid stored token snapshot at runtime; a JSON-RPC 401/authentication failure invalidates the snapshot for subsequent ACP children and returns re-login guidance.
+- During `session_send`, explicit `reasoningEffort` / `contextWindow` configuration failures propagate instead of being skipped; environment defaults are skipped only when WorkBuddy definitively reports the option unsupported, while network, transport, and protocol errors are surfaced. Rejected startup default `thought_level` is cleared from the task record.
+- Clear ACP preflight authentication failures that fall back to one-shot CLI: an `Authentication required` result with an empty body now marks the task `failed`, keeps `reportAvailable=false`, preserves the explicit error and re-login hint, and never marks it `awaiting_review`.
+- Mark pre-execution deterministic authentication rejections as `failed` instead of `uncertain`; only submitted prompts with potentially side-effecting but unconfirmed outcomes become `uncertain`, and they are not replayed.
+- `workbuddy_session_close` now only releases local ACP resources, rejects pending permission waiters, clears residual pending permissions and live `runtimeTraces`, and preserves terminal statuses such as `cancelled`, `failed`, and `uncertain`.
+- Add bounded timeouts for ACP initialize/session/config/cancel requests; timed-out pending requests are cleared so late responses cannot pollute later requests.
+- Stop MCP intake idempotently on stdin `end`/`close` and exit signals, and reap active ACP clients and their child process trees within a bounded window, including Windows and in-flight startup races.
+- Cache disk session JSONL reads by `mtime` and `size` with invalidation; out-of-range or invalid timestamps fall back safely without dropping the rest of the session history.
+- Deduplicate usage across `providerData.messageId`, `message.id`, and a no-id fallback; clamp `cacheHitRate` to `[0, 1]` across provider usage conventions.
+- Clean up redundant PR #2 comments.
+
+### Compatibility and validation
+
+- Verified WorkBuddy 5.13.2 / CodeBuddy CLI 2.185.0 on Windows for versioned CLI discovery, CLI `--version`, isolated tokenless login entry/URL emission, timeout/shutdown cleanup, and package build/pack; real account authorization and full task E2E were not completed in this validation and remain user-run steps.
+- Verified the latest cached model catalog snapshot (2026-12-30) from `%USERPROFILE%\.workbuddy\cache\acc-product-config-v3-<pid>-<uuid>.json` plus the richest sibling: 23 models in the `cli` picker and 67 in the full cached union.
+- Historical full real-task validation: WorkBuddy 5.12.3 / CodeBuddy CLI 2.181.0.
+- Upgrade by installing 0.4.0 and re-running `workbuddy-t3 install` so the copied T3 wrapper is updated.
+
 ## 0.3.1 - 2026-12-09
 
 - Discover WorkBuddy's versioned CLI layout (`versions/<version>/resources/app.asar.unpacked/cli/bin/codebuddy`) as well as the legacy layout.

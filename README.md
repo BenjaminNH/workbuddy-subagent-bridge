@@ -17,7 +17,7 @@ WorkBuddy Subagent Bridge 是一个本地 ACP/MCP 桥接器：
 - 让同一 WorkBuddy 会话持续接收反馈，完成“分派—执行—验收—修订”流程。
 - 在 T3 Code 中把 WorkBuddy 作为 provider 使用，保留模型选择、Thinking 和权限审批。
 
-当前版本为 `0.3.1`，已在 Windows 上完成真实验证。变更记录见 [CHANGELOG.md](https://github.com/BenjaminNH/workbuddy-subagent-bridge/blob/main/CHANGELOG.md)。
+当前版本为 `0.4.0`。已在 Windows 上核对 WorkBuddy 5.13.2 / CodeBuddy CLI 2.185.0，并在隔离用户目录中验证：无令牌首次登录可以启动、约 2–4 秒输出登录入口链接、超时退出并回收登录子进程；本轮未完成真实账号授权。最近一次完整真实任务验证的环境为 WorkBuddy 5.12.3 / CLI 2.181.0。变更记录见 [CHANGELOG.md](https://github.com/BenjaminNH/workbuddy-subagent-bridge/blob/main/CHANGELOG.md)。
 
 ## 安装
 
@@ -35,9 +35,13 @@ workbuddy-subagent login
 
 默认使用微信登录。也可用 `--method external`（Google/GitHub）、`--method iOA`（企业 iOA）或 `--method selfhosted`（企业域名）。浏览器未自动打开时，命令会打印登录 URL。
 
-登录成功后，Bridge 会把 access token 保存到 `%LOCALAPPDATA%\workbuddy-subagent-bridge\auth.json`，并通过 `CODEBUDDY_AUTH_TOKEN` 传给 WorkBuddy 子进程。WorkBuddy 5.11 的 CLI 自身凭据文件使用了桌面端密钥，独立进程无法解密，因此不能直接复用；该文件属于用户凭据，不要共享或提交。token 失效后重新执行 `login`。
+`workbuddy-subagent login` 与 `workbuddy-t3 login` 使用同一登录流程：启动 WorkBuddy CLI 时不会注入旧 `auth.json`，也不会继承父进程的 `CODEBUDDY_AUTH_TOKEN`、`CODEBUDDY_API_KEY` 等令牌；首次无令牌登录会进入 WorkBuddy 的 account-scoped 登录入口并即时输出登录链接。命令会在约 2–4 秒内给出入口提示；浏览器未自动打开时，直接使用终端输出的链接完成授权。默认等待 180 秒，可用 `--timeout <秒>` 或 `WORKBUDDY_LOGIN_TIMEOUT_MS` 调整；超时或按 `Ctrl+C` 会清理登录子进程，不写入凭据。
 
-当前验证环境：WorkBuddy 5.12.3、CodeBuddy CLI 2.181.0、Node.js 24.22.1。已完成真实任务验证：`plan` 任务、`default` 权限审批（Write/Edit）、文件写入、`session_send` 修订和报告读取；并验证了 WorkBuddy 版本化 CLI 目录与 ACP 握手。
+登录成功后，Bridge 先校验 JWT 的 `iat` / `exp`：拒绝已过期、`iat` 在异常未来、`exp` 早于 `iat` 或有效期异常过长的 token；校验失败不会改动已有凭据。校验通过后，Bridge 才把 access token 原子替换到 `%LOCALAPPDATA%\workbuddy-subagent-bridge\auth.json`，并通过 `CODEBUDDY_AUTH_TOKEN` 传给 WorkBuddy 子进程。WorkBuddy 5.11 至 5.13 的 CLI 自身凭据文件使用了桌面端密钥，独立进程无法解密，因此不能直接复用；该文件属于用户凭据，不要共享或提交。
+
+运行时若凭据已过期或认证被拒绝，Bridge 会停止继续注入该 token 快照，并在错误中提示重新执行 `workbuddy-subagent login`（T3 场景为 `workbuddy-t3 login`）。`doctor` 与 `workbuddy-t3 doctor` 的 `auth` 会区分 `missing`、`expired`、`unknown`、`valid`（本地未过期），并在输出中给出 `expiresAt` 与处理建议；`unknown` 表示不透明 token 无法在本地解析过期时间，或凭据文件格式异常（此时 `ok` 为 `false`）。
+
+当前验证环境：WorkBuddy 5.13.2、CodeBuddy CLI 2.185.0、Node.js 24.22.1。本轮已核对 CLI 版本、版本化 CLI 路径、隔离首次登录入口链接输出和超时/退出清理；真实账号授权与完整任务链路由用户按下方步骤在真机完成。历史上已用 WorkBuddy 5.12.3 完成 `plan` 任务、`default` 权限审批（Write/Edit）、文件写入、`session_send` 修订和报告读取。
 
 ### 交由 Agent 安装
 
@@ -139,7 +143,7 @@ workbuddy-t3 install
 - T3 Code 的本地 provider 配置不是公开插件 API；T3 升级后先运行 `workbuddy-t3 doctor`。
 - WorkBuddy 目前只有 Windows 版本。
 - WorkBuddy 不支持 `session/list` / `session/close`，T3 的个别会话管理按钮可能报错；聊天、权限审批和 `session/load` 恢复不受影响。
-- token 过期后重新执行 `workbuddy-t3 login`。
+- token 过期或运行时认证失败后重新执行 `workbuddy-t3 login`；`workbuddy-t3 doctor` 会显示 `auth.status`、过期时间与建议。
 
 ## 基本使用
 
@@ -161,15 +165,26 @@ workbuddy-t3 install
 
 ### 模型选择
 
-`workbuddy_models` 默认返回 WorkBuddy 当前 `cli` 模型选择器里的条目，数量随 WorkBuddy 配置变化（本机实测 3–19 个；5.11 的分层目录为 `fast-model`、`balanced-model`、`deep-model`）。
+`workbuddy_models` 默认返回 WorkBuddy 当前 `cli` 模型选择器里的条目，数量随 WorkBuddy 配置变化。2026-12-30 在 WorkBuddy 5.13.2 的本机缓存快照中核对：最新 `acc-product-config-v3-<pid>-<uuid>.json` 的 `cli` 选择器为 23 个模型（含 `fast-model`、`balanced-model`、`deep-model`、`hy4std`、`hy4.1-flash`、`deepseek-v4.1-flash` 等）；5.11 的分层目录仍为 `fast-model`、`balanced-model`、`deep-model`。
 
-传 `all: true` 会合并缓存中的完整产品目录（当前实测 61 个，含 `deepseek-v4.1-flash`、`glm-5.4`、`kimi-k3.1-pro`、`glm-5.3` 等）。CLI 接受目录中的任意模型 ID，即使它不在当前选择器里；已实测把 `deepseek-v4.1-flash`、`glm-5.4`、`kimi-k3.1-pro` 直接传给 `workbuddy_session_start` 的 `modelId`，均返回 `MODEL_OK`。
+传 `all: true` 会合并缓存中的完整产品目录（同一快照实测 67 个，来源为 `%USERPROFILE%\.workbuddy\cache` 的当前进程 spill 文件及同目录最丰富的 `acc-product-config-v3-*` sibling，含 `deepseek-v4.1-flash`、`glm-5.4`、`kimi-k3.1-pro` 等）。模型数量随 WorkBuddy 更新变化，以 `workbuddy_models --all` 或 MCP 返回为准。CLI 接受目录中的任意模型 ID，即使它不在当前选择器里；已实测把 `deepseek-v4.1-flash`、`glm-5.4`、`kimi-k3.1-pro` 直接传给 `workbuddy_session_start` 的 `modelId`，均返回 `MODEL_OK`。
 
 ACP `session/new` 只公布选择器子集；`_codebuddy.ai/models/refresh` 仅对 Web UI 客户端开放（stdio 返回 `web-ui-only`），所以 Bridge 从产品配置缓存读取完整目录。
 
 ### 推理等级
 
 `workbuddy_session_start` 支持 `reasoningEffort`：`disabled`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`、`enabled`。Bridge 通过 ACP `session/set_config_option` 设置 `thought_level`，并在 `session_send` 重新加载会话后再次应用。已实测 `deepseek-v4.1-flash` + `high` 完成真实检索任务。
+
+默认配置可以通过环境变量提供，显式的工具参数优先：
+
+| 环境变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `WORKBUDDY_DEFAULT_MODEL` | 产品目录默认模型 | 未传 `modelId` 时使用 |
+| `WORKBUDDY_DEFAULT_REASONING_EFFORT` | 未设置 | `thought_level` 默认值 |
+| `WORKBUDDY_DEFAULT_CONTEXT_WINDOW` | 未设置 | `context_window` 默认值，正整数 token 数 |
+| `WORKBUDDY_LOGIN_TIMEOUT_MS` | `180000` | 登录等待超时，单位毫秒 |
+
+`session_send` 对显式传入的 `reasoningEffort` / `contextWindow` 再次设置失败会直接返回错误，不会静默跳过；只有来自环境默认值、且 WorkBuddy 明确返回不支持该配置项时，Bridge 才会记录跳过并清理任务记录中的对应默认值。网络、通信、协议异常不会被吞掉。启动阶段默认 `thought_level` 被拒绝时，任务记录会同步清除该默认值。
 
 ## 权限模式
 
@@ -196,13 +211,23 @@ ACP `session/new` 只公布选择器子集；`_codebuddy.ai/models/refresh` 仅�
 | `workbuddy_session_start` | 创建 WorkBuddy 任务 |
 | `workbuddy_session_send` | 向同一会话发送后续反馈 |
 | `workbuddy_session_status` | 查询任务状态和权限请求 |
-| `workbuddy_session_report` | 读取当前任务的最终报告 |
+| `workbuddy_session_report` | 读取当前任务的最终报告（含 `traceSummary`） |
+| `workbuddy_session_trace` | 读取执行轨迹、文件、token 用量和参考积分倍率（PR #2） |
 | `workbuddy_session_permission_reply` | 回复权限请求 |
 | `workbuddy_session_cancel` | 取消任务 |
-| `workbuddy_session_close` | 关闭本地会话进程 |
+| `workbuddy_session_close` | 释放本地 ACP 资源、清理权限等待与内存轨迹，不改变任务状态 |
 | `workbuddy_status` | 列出任务及其状态 |
 | `workbuddy_models` | 查询模型目录；`all: true` 返回完整缓存目录 |
 | `workbuddy_doctor` | 检查本机运行环境 |
+
+### 状态摘要与执行轨迹
+
+0.4.0 包含 PR #2（感谢 @liuhengyuan666）引入的状态摘要和轨迹能力：
+
+- `workbuddy_session_status` 返回 `task`、`reportAvailable`、`progressSummary`（耗时、最近动作、最近工具、停滞提示）和 `usageSummary`（token 用量与上下文 token）。
+- `workbuddy_session_report` 保留报告正文并附带 `traceSummary`（耗时、工具调用数、触及文件、用量）。
+- `workbuddy_session_trace` 合并当前进程的 ACP 内存轨迹与磁盘 session JSONL；默认排除 `assistant_text`、始终排除私有思考块，`includeText: true` 才返回简短助手文本，`limit` 默认 30、上限 100。磁盘 JSONL 按 `mtime + size` 轻缓存并在变化时失效；越界时间戳会安全回退而不丢弃整份历史；用量跨 `providerData.messageId` / `message.id` 去重并含无 ID 兜底，`cacheHitRate` 限制在 `[0, 1]`。
+- `workbuddy_session_close` 只释放本地 ACP 客户端、拒绝残留权限等待并清除内存轨迹，保留 `cancelled`、`failed`、`uncertain` 等既有终态，不会把失败或取消的任务改写为 `completed`。
 
 ## 安全边界和当前限制
 
@@ -210,10 +235,12 @@ ACP `session/new` 只公布选择器子集；`_codebuddy.ai/models/refresh` 仅�
 - 默认使用 `plan`，高风险权限必须在任务级别显式指定。
 - 日志只记录基础生命周期信息，不记录 prompt、结果正文、文件内容或凭据。
 - ACP 是多轮任务的主路径；CLI 只用于一次性任务或 ACP 启动前失败的兼容场景。
-- ACP prompt 已提交但结果不确定时，不会自动切换 CLI 重放。
+- ACP 握手、会话创建/加载、配置设置与取消请求都有有界超时；MCP 进程在 stdin `end`/`close` 或退出信号下停止接受新请求，并在限时内回收活跃 ACP 客户端及其子进程树（Windows 使用进程树终止）。
+- ACP 预检失败后回退的一次性 CLI 若返回认证拒绝（包括 `Authentication required` 且正文为空），任务标记为 `failed`、`reportAvailable=false` 并保留明确错误与重登提示，不会标记为 `awaiting_review`。执行前可确定的认证拒绝不标记为 `uncertain`，避免重复执行；只有 prompt 已提交且可能产生副作用、结果无法确认时才标记为 `uncertain`，并且不会自动重放。
 - WorkBuddy 5.11 不再写固定的 `acc-product-config-v3.json`。Bridge 会从 `~/.workbuddy/cache` 选择当前进程的 `acc-product-config-v3-<pid>-<uuid>.json`，并以 `CODEBUDDY_HOST=workbuddy-desktop` 启动 CLI；找不到时回退到 ACP `session/new` 的内置模型列表。
 - CodeBuddy CLI 仍未实现 `session/cancel`；取消任务时 Bridge 会终止该任务的 ACP 子进程，持久化 session 仍可在后续 `session_send` 时加载。
-- 如果 CodeBuddy CLI 未登录，ACP 会返回 `refusal`。Bridge 将任务标记为 `failed` 并返回原始错误，不会把空报告当作成功，也不会把它标成不可重放的 `uncertain`。
+- 如果 CodeBuddy CLI 未登录，ACP 会返回 `refusal`。Bridge 将任务标记为 `failed` 并返回原始错误与重登提示，不会把空报告当作成功，也不会把它标成不可重放的 `uncertain`。
+- `session_send` 重新加载会话或设置显式配置失败时返回明确错误并将任务标记为 `failed`（执行前失败），不会把未执行的 prompt 标记为 `uncertain`。
 - `completed` 和 `cancelled` 是任务状态标签；如果 WorkBuddy 仍支持加载 session，可以继续发送反馈。
 - 报告保存在当前 Bridge 进程内。Bridge 进程重启后的无缝任务恢复不属于当前 MVP 的保证范围。
 - 当前版本不提供远程公网 Agent 服务、A2A、多账号池、多供应商调度、自动 worktree、GUI 自动化或 OpenAI/Anthropic API 兼容层。
@@ -225,8 +252,11 @@ npm install
 npm test
 npm run typecheck
 npm run build
+npm pack
 npm run doctor
 ~~~
+
+自动化验证请在隔离的 `HOME` / `USERPROFILE` / `AppData` 和临时 `auth.json` 路径下进行，避免读写真实凭据。真机首次登录验收步骤见 [RELEASE_NOTES.md](RELEASE_NOTES.md)：先在隔离用户目录运行 `workbuddy-subagent login --timeout 15 --cli-path <WorkBuddy CLI>` 观察入口链接与超时清理，再由用户在自己的 WorkBuddy 环境中完成扫码授权。
 
 ## 问题反馈
 
