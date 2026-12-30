@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { isAbsolute, dirname, join } from "node:path";
-import { readStoredAuthToken } from "./auth-store.js";
+import { authReport, inspectStoredAuth, type AuthReport } from "./auth-store.js";
 import { resolveCliPath } from "./cli-discovery.js";
 import {
   readT3Settings,
@@ -44,7 +44,7 @@ export interface T3DoctorReport {
     version?: string;
     error?: string;
   };
-  auth: { ok: boolean; source: T3DoctorCheckSource; error?: string };
+  auth: AuthReport;
 }
 
 interface ProviderConfigRead {
@@ -87,12 +87,9 @@ export async function runT3Doctor(options: { t3Home?: string } = {}): Promise<T3
       installRoot: environmentResolution.installRoot,
       version: environmentResolution.version
     },
-    auth: { ok: false, source: "environment" }
+    auth: authReport(inspectStoredAuth(), "environment")
   };
   if (!report.workbuddy.ok) report.workbuddy.error = "WorkBuddy CLI not found; set WORKBUDDY_CLI_PATH.";
-  report.auth = readStoredAuthToken()
-    ? { ok: true, source: "environment" }
-    : { ok: false, source: "environment", error: "Run workbuddy-t3 login first." };
 
   try {
     report.t3.version = (await readFile(t3VersionPath(home), "utf8")).trim() || undefined;
@@ -194,9 +191,10 @@ export async function runT3Doctor(options: { t3Home?: string } = {}): Promise<T3
       const checked = resolution.attempts.slice(-8).map((path) => `  - ${path}`).join("\n");
       report.workbuddy.error = `WorkBuddy CLI not found for the installed provider.${checked ? ` Checked:\n${checked}` : ""}`;
     }
-    report.auth = readStoredAuthToken({ WORKBUDDY_SUBAGENT_AUTH_PATH: configuredPaths.authPath })
-      ? { ok: true, source: "provider-config" }
-      : { ok: false, source: "provider-config", error: "Run workbuddy-t3 login first." };
+    report.auth = authReport(
+      inspectStoredAuth({ WORKBUDDY_SUBAGENT_AUTH_PATH: configuredPaths.authPath }),
+      "provider-config"
+    );
   }
   report.ok = report.t3.ok && report.provider.ok && report.workbuddy.ok && report.auth.ok;
   return report;

@@ -1,35 +1,36 @@
-v0.3.1 — 修复 WorkBuddy 版本化 CLI 升级后的连接中断
+v0.4.0 — 新增会话轨迹与默认配置，修复登录认证、终态与生命周期问题
 
-## 0.3.1
+## 0.4.0
+
+### Added
+
+- 合并 PR #2（感谢 @liuhengyuan666）：新增 `workbuddy_session_trace` 工具，用于读取标准化执行轨迹、涉及文件、Token 用量与模型参考倍率；`workbuddy_session_status` 新增 `progressSummary` 与 `usageSummary`；`workbuddy_session_report` 新增 `traceSummary`。
+- 新增默认配置环境变量：`WORKBUDDY_DEFAULT_MODEL`、`WORKBUDDY_DEFAULT_REASONING_EFFORT`、`WORKBUDDY_DEFAULT_CONTEXT_WINDOW`，`workbuddy_session_start` 新增可选参数 `contextWindow`。
+- 登录命令新增 `--timeout <秒>` 与 `WORKBUDDY_LOGIN_TIMEOUT_MS`（默认 180000 ms）超时控制。
+- `workbuddy-subagent doctor` 与 `workbuddy-t3 doctor` 的 `auth` 字段新增 `status`（`missing` / `expired` / `unknown` / `valid`）、`expiresAt` 与处理建议。
 
 ### Fixed
 
-- 支持 WorkBuddy 5.12.3 的版本化 CLI 布局：`versions/<version>/resources/app.asar.unpacked/cli/bin/codebuddy`；旧 `resources/...` 布局继续兼容。
-- WorkBuddy 升级删除旧 CLI 路径后，provider 会从配置中的安装根或失效路径反推安装根，自动选择最新有效版本，不再停留在旧路径。
-- `provider-config.json` 升级到 v2，记录稳定的 `workbuddyHome`、最近解析的 `cliPath` 和安装时的 `bridgeVersion`。
-- `workbuddy-t3 doctor` 同时报告配置路径与解析路径，并检查已复制包装器版本；旧包装器会明确提示重新执行 `workbuddy-t3 install`。
-- 安装时优先使用配置中的安装根，避免继承的 `WORKBUDDY_HOME` 覆盖；路径中包含祖先 `resources` 目录时也能正确解析。
-- 注册表发现支持 `InstallLocation`、未加引号的带空格路径和 `REG_EXPAND_SZ`。
-- 修正 `workbuddy-subagent doctor` 在版本化 CLI 下推导 WorkBuddy 根目录错误。
-- 增加覆盖版本化布局、版本排序、不完整版本、失效路径、旧包装器版本和注册表的回归测试。
-
-### Changed
-
-- 运行时启动日志新增 `cliSource`、`cliFound`、`installRoot` 和 `version`，便于定位 WorkBuddy 升级问题。
-- 安装 npm 包后仍需执行一次 `workbuddy-t3 install`，因为 T3 使用复制到 provider 目录的包装器。
+- 修复 `workbuddy-subagent login` 与 `workbuddy-t3 login` 在重登时仍注入旧 `auth.json` 或继承父进程令牌导致写回过期凭据、以及无令牌首次登录静默卡死的问题；现统一走干净的登录入口并即时输出链接，超时或中断时限时回收子进程树。
+- 保存登录凭据前校验 JWT `iat` / `exp` 并原子替换，拒绝写入已过期或异常凭据；运行时遇到过期或 401 自动停用失效快照并提示重新登录。
+- 修复 `workbuddy_session_close` 将 `cancelled`、`failed`、`uncertain` 等终态改写为 `completed` 的问题；关闭仅释放本地 ACP 资源、权限等待与内存轨迹并保留原终态。
+- 修复 ACP 预检失败回退一次性 CLI 遇认证拒绝返回空正文时被误标为 `awaiting_review` 与 `reportAvailable=true` 的问题；执行前认证拒绝统一标记为 `failed` 与 `reportAvailable=false`。
+- 为 ACP 握手、会话、配置、取消及 `session/prompt` 补充有界超时保护并清理挂起请求；MCP 入口监听 stdin 关闭及退出信号，限时回收全部活跃 ACP 子进程树。
+- 完善 `session_send` 显式配置失败传播与默认配置跳过边界，补充磁盘 JSONL 轻缓存、异常时间戳回退、用量去重与缓存命中率 `[0, 1]` 保护。
 
 ### Compatibility
 
-- 已验证 WorkBuddy 5.12.3 / CodeBuddy CLI 2.181.0
-- T3 Code 当前验证环境
+- 已验证 WorkBuddy 5.13.2 / CodeBuddy CLI 2.185.0（隔离真实授权、模型发现、任务执行与续聊、报告与轨迹、终态保留及退出清理）
+- T3 Code 当前验证环境（CLI 与凭据诊断已同步升级）
 - Windows / Node.js 20+
 - 保留原有 npm 包名、三个 bin、provider id 和数据目录
 
 ### Upgrade
 
 ```powershell
-npm install -g workbuddy-subagent-bridge@0.3.1
+npm install -g workbuddy-subagent-bridge@0.4.0
+workbuddy-subagent login
 workbuddy-t3 install
 ```
 
-完全退出并重启 T3 Code 后生效。若仍看到旧的 provider 缓存，先重启 T3 让探针重新创建测试会话。
+如需在 T3 Code 中使用，执行 `workbuddy-t3 install` 后完全退出并重启 T3 Code 生效。

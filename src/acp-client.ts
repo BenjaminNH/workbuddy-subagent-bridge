@@ -1,24 +1,41 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { createInterface } from "node:readline";
 import { randomUUID } from "node:crypto";
+import { createInterface, type Interface } from "node:readline";
+import { invalidateStoredAuthSnapshot, readStoredAuthToken } from "./auth-store.js";
+import { killProcessTreeSync, terminateProcessTree } from "./process-tree.js";
 import { isRecord, textFromContent } from "./utils.js";
-import { readStoredAuthToken } from "./auth-store.js";
 
-// WorkBuddy 5.8+ ships only dist/codebuddy-lite-wb.mjs. Without this variable,
-// --acp and -p try to load the removed headless bundle and exit immediately.
-export function codebuddyChildEnv(productConfigPath?: string | null): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, CODEBUDDY_FORCE_LITE_WB_BUNDLE: "1" };
-  const token = readStoredAuthToken();
-  if (token) env.CODEBUDDY_AUTH_TOKEN = token;
-  // The GUI catalog lives in this cache. Stdio ACP still advertises the embedded
-  // menu, but the child resolves model ids against the same file the app uses.
-  if (productConfigPath) {
-    env.ACC_PRODUCT_CONFIG_PATH = productConfigPath;
-    // Since CodeBuddy 2.17x the CLI ignores ACC_PRODUCT_CONFIG_PATH unless it
-    // identifies as a WorkBuddy desktop child.
-    env.CODEBUDDY_HOST = "workbuddy-desktop";
+export const DEFAULT_ACP_REQUEST_TIMEOUT_MS = 5000;
+export const DEFAULT_ACP_CANCEL_TIMEOUT_MS = 3000;
+export const DEFAULT_ACP_PROMPT_TIMEOUT_MS = 30 * 60 * 1000;
+const AUTH_ENV_PATTERN = /^(?:CODEBUDDY|WORKBUDDY)_.*(?:TOKEN|API_KEY|SECRET|PASSWORD|CREDENTIAL)/i;
+const STRIPPED_ENV_KEYS = [
+  "ACC_PRODUCT_CONFIG_PATH",
+  "ACC_PRODUCT_CONFIG_V2",
+  "ACC_PRODUCT_CONFIG_V3",
+  "CODEBUDDY_HOST"
+];
+const AUTH_FAILURE_PATTERN = /authentication required|not authenticated|not logged in|unauthorized|invalid token|token (?:has )?expired|expired token|login required|please .*login|sign in|\b401\b/i;
+
+export function isAuthenticationFailure(code: unknown, message: string): boolean {
+  return code === 401 || code === "401" || AUTH_FAILURE_PATTERN.test(message);
+}
+
+export function withLoginHint(message: string): string {
+  if (/workbuddy-subagent login|workbuddy-t3 login/i.test(message)) return message;
+  return `${message} Run \`workbuddy-subagent login\` (or \`workbuddy-t3 login\` for T3 Code) to sign in again.`;
+}
+
+export class AcpError extends Error {
+  constructor(
+    message: string,
+    readonly method?: string,
+    readonly code?: number | string,
+    readonly timeout = false
+  ) {
+    super(message);
+    this.name = "AcpError";
   }
-  return env;
 }
 
 export class PromptRefusedError extends Error {
@@ -35,6 +52,12 @@ export interface AcpClientOptions {
   modelId?: string;
   productConfigPath?: string | null;
   noSessionPersistence?: boolean;
+  includeStoredAuth?: boolean;
+  requestTimeoutMs?: number;
+  cancelTimeoutMs?: number;
+  promptTimeoutMs?: number;
+  closeTimeoutMs?: number;
+  signal?: AbortSignal;
   onServerRequest?: (request: AcpServerRequest) => Promise<unknown>;
   onNotification?: (method: string, params: unknown) => void;
   onSessionUpdate?: (update: AcpUpdate) => void;
@@ -53,50 +76,139 @@ export interface AcpUpdate {
   raw: unknown;
 }
 
-export class AcpClient {
-  private readonly process: ChildProcessWithoutNullStreams;
-  private nextId = 1;
-  private readonly pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
-  private readonly updates: AcpUpdate[] = [];
-  private readonly lineReader;
-  private closed = false;
+interface PendingRequest {
+  resolve: (value: unknown) => void;
+  reject: (error: Error) => void;
+  method: string;
+  timer?: NodeJS.Timeout;
+}
 
-  private constructor(private readonly options: AcpClientOptions, child: ChildProcessWithoutNullStreams) {
+function childEnvironment(productConfigPath?: string | null, options: { includeAuth?: boolean } = {}): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value === undefined || STRIPPED_ENV_KEYS.includes(key) || AUTH_ENV_PATTERN.test(key)) continue;
+    env[key] = value;
+  }
+  env.CODEBUDDY_FORCE_LITE_WB_BUNDLE = "1";
+  if (options.includeAuth !== false) {
+    const token = readStoredAuthToken();
+    if (token) env.CODEBUDDY_AUTH_TOKEN = token;
+  }
+  if (productConfigPath) {
+    env.ACC_PRODUCT_CONFIG_PATH = productConfigPath;
+    env.CODEBUDDY_HOST = "workbuddy-desktop";
+  }
+  return env;
+}
+
+export function codebuddyChildEnv(
+  productConfigPath?: string | null,
+  options: { includeAuth?: boolean } = {}
+): NodeJS.ProcessEnv {
+  return childEnvironment(productConfigPath, options);
+}
+
+export class AcpClient {
+  private static readonly active = new Set<AcpClient>();
+  private static exitHookInstalled = false;
+  private readonly process: ChildProcessWithoutNullStreams;
+  private readonly lineReader: Interface;
+  private readonly authToken?: string;
+  private nextId = 1;
+  private readonly pending = new Map<number, PendingRequest>();
+  private readonly updates: AcpUpdate[] = [];
+  private stderrTail = "";
+  private closed = false;
+  private closePromise?: Promise<void>;
+  private exitNotified = false;
+
+  private constructor(
+    private readonly options: AcpClientOptions,
+    child: ChildProcessWithoutNullStreams,
+    authToken?: string
+  ) {
     this.process = child;
+    this.authToken = authToken;
+    AcpClient.active.add(this);
+    if (!AcpClient.exitHookInstalled) {
+      AcpClient.exitHookInstalled = true;
+      process.once("exit", () => {
+        for (const client of AcpClient.active) killProcessTreeSync(client.process);
+      });
+    }
     this.lineReader = createInterface({ input: child.stdout });
     this.lineReader.on("line", (line) => this.onLine(line));
-    child.on("error", (error) => {
-      this.failPending(error);
-      this.options.onExit?.(error);
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk: string) => {
+      this.stderrTail = (this.stderrTail + chunk).slice(-4096);
     });
+    child.stdin.on("error", (error) => {
+      if (!this.closed) this.failPending(new AcpError(`ACP stdin error: ${error.message}`));
+    });
+    child.on("error", (error) => this.handleExit(error));
     child.on("exit", (code, signal) => {
-      if (!this.closed) {
-        const error = new Error(`ACP process exited (${code ?? "null"}/${signal ?? "none"})`);
-        this.failPending(error);
-        this.options.onExit?.(error);
-      }
+      this.handleExit(new Error(`ACP process exited (${code ?? "null"}/${signal ?? "none"})`));
     });
   }
 
   static async start(options: AcpClientOptions): Promise<AcpClient> {
-    // CodeBuddy 2.161 keeps stdio ACP inside the server-mode strategy.
-    // --acp alone selects the headless one-shot path and exits 0.
+    if (options.signal?.aborted) throw new AcpError("ACP start aborted");
     const args = [options.cliPath, "--serve", "--acp", "--permission-mode", options.permissionMode];
     if (options.modelId) args.push("--model", options.modelId);
     if (options.noSessionPersistence) args.push("--no-session-persistence");
+    const env = childEnvironment(options.productConfigPath, { includeAuth: options.includeStoredAuth !== false });
     const child = spawn(process.execPath, args, {
       cwd: options.cwd,
       windowsHide: true,
       stdio: ["pipe", "pipe", "pipe"],
-      env: codebuddyChildEnv(options.productConfigPath)
+      env,
+      detached: process.platform !== "win32"
     });
-    const client = new AcpClient(options, child);
-    await client.request("initialize", {
-      protocolVersion: 1,
-      clientCapabilities: {},
-      clientInfo: { name: "workbuddy-subagent-bridge", version: "0.1.0" }
+    const client = new AcpClient(options, child, env.CODEBUDDY_AUTH_TOKEN);
+    const onAbort = (): void => {
+      void client.close();
+    };
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      await client.request(
+        "initialize",
+        {
+          protocolVersion: 1,
+          clientCapabilities: {},
+          clientInfo: { name: "workbuddy-subagent-bridge", version: "0.4.0" }
+        },
+        { timeoutMs: options.requestTimeoutMs ?? DEFAULT_ACP_REQUEST_TIMEOUT_MS }
+      );
+      if (options.signal?.aborted) throw new AcpError("ACP start aborted");
+      return client;
+    } catch (error) {
+      await client.close();
+      if (options.signal?.aborted) throw new AcpError("ACP start aborted");
+      throw error;
+    } finally {
+      options.signal?.removeEventListener("abort", onAbort);
+    }
+  }
+
+  static async shutdownAll(timeoutMs = 3000): Promise<void> {
+    const clients = [...AcpClient.active];
+    if (clients.length === 0) return;
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, timeoutMs);
+      timer.unref?.();
     });
-    return client;
+    await Promise.race([
+      Promise.allSettled(clients.map((client) => client.close())).then(() => undefined),
+      timeout
+    ]);
+    clearTimeout(timer);
+    for (const client of clients) {
+      if (!AcpClient.active.has(client)) continue;
+      killProcessTreeSync(client.process);
+      client.lineReader.close();
+      AcpClient.active.delete(client);
+    }
   }
 
   async newSession(): Promise<{ sessionId: string; models?: unknown }> {
@@ -115,7 +227,11 @@ export class AcpClient {
       sessionId,
       prompt: [{ type: "text", text: message }]
     });
-    if (isRecord(result) && result.stopReason === "refusal") throw refusalError(result);
+    if (isRecord(result) && result.stopReason === "refusal") {
+      const error = refusalError(result);
+      if (isAuthenticationFailure(undefined, error.message)) this.invalidateAuth();
+      throw error;
+    }
     const text = isRecord(result) ? textFromContent(result.content) || textFromContent(result.message) : "";
     return { text, updates: [...this.updates] };
   }
@@ -136,26 +252,83 @@ export class AcpClient {
     return this.request("session/set_config_option", { sessionId, configId, value });
   }
 
-  async close(): Promise<void> {
-    if (this.closed) return;
-    this.closed = true;
-    this.lineReader.close();
-    const exited = this.process.exitCode !== null || this.process.signalCode !== null
-      ? Promise.resolve()
-      : new Promise<void>((resolve) => this.process.once("exit", () => resolve()));
-    this.process.kill();
-    this.failPending(new Error("ACP client closed"));
-    // On Windows the child can keep its working directory locked briefly after
-    // kill(). Await exit so callers can safely tear down temporary workspaces.
-    await Promise.race([exited, new Promise<void>((resolve) => setTimeout(resolve, 1000))]);
+  close(): Promise<void> {
+    if (!this.closePromise) this.closePromise = this.performClose();
+    return this.closePromise;
   }
 
-  private request(method: string, params: unknown): Promise<unknown> {
+  private async performClose(): Promise<void> {
+    this.closed = true;
+    this.lineReader.close();
+    this.failPending(new AcpError("ACP client closed"));
+    if (!this.exitNotified) {
+      await terminateProcessTree(this.process, {
+        graceMs: 300,
+        timeoutMs: this.options.closeTimeoutMs ?? 3000
+      });
+    }
+    AcpClient.active.delete(this);
+  }
+
+  private request(method: string, params: unknown, options: { timeoutMs?: number } = {}): Promise<unknown> {
+    if (this.closed) return Promise.reject(new AcpError(`ACP client is closed before ${method}`, method));
+    if (this.authToken && readStoredAuthToken() !== this.authToken) {
+      this.invalidateAuth();
+      return Promise.reject(
+        new AcpError(
+          withLoginHint("WorkBuddy authentication required: stored token is expired, invalidated, or replaced."),
+          method,
+          401
+        )
+      );
+    }
     const id = this.nextId++;
+    const timeoutMs = options.timeoutMs ?? this.timeoutFor(method);
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.process.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+      const pending: PendingRequest = { resolve, reject, method };
+      if (timeoutMs > 0) {
+        pending.timer = setTimeout(() => {
+          this.complete(id, (entry) => {
+            entry.reject(new AcpError(`ACP request ${method} timed out after ${timeoutMs}ms`, method, undefined, true));
+          });
+        }, timeoutMs);
+      }
+      this.pending.set(id, pending);
+      try {
+        this.process.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`, (error) => {
+          if (!error) return;
+          this.complete(id, (entry) => {
+            entry.reject(new AcpError(`ACP stdin write failed for ${method}: ${error.message}`, method));
+          });
+        });
+      } catch (error) {
+        this.complete(id, (entry) => {
+          entry.reject(new AcpError(`ACP stdin write failed for ${method}: ${error instanceof Error ? error.message : String(error)}`, method));
+        });
+      }
     });
+  }
+
+  private timeoutFor(method: string): number {
+    if (method === "authenticate") return 0;
+    if (method === "session/prompt") {
+      const configured = this.options.promptTimeoutMs;
+      return typeof configured === "number" && Number.isFinite(configured) && configured > 0
+        ? configured
+        : DEFAULT_ACP_PROMPT_TIMEOUT_MS;
+    }
+    if (method === "session/cancel") {
+      return this.options.cancelTimeoutMs ?? this.options.requestTimeoutMs ?? DEFAULT_ACP_CANCEL_TIMEOUT_MS;
+    }
+    return this.options.requestTimeoutMs ?? DEFAULT_ACP_REQUEST_TIMEOUT_MS;
+  }
+
+  private complete(id: number, action: (pending: PendingRequest) => void): void {
+    const pending = this.pending.get(id);
+    if (!pending) return;
+    this.pending.delete(id);
+    clearTimeout(pending.timer);
+    action(pending);
   }
 
   private onLine(line: string): void {
@@ -172,10 +345,23 @@ export class AcpClient {
       return;
     }
     if (typeof value.id === "number" && this.pending.has(value.id)) {
-      const pending = this.pending.get(value.id)!;
-      this.pending.delete(value.id);
-      if (isRecord(value.error)) pending.reject(new Error(String(value.error.message ?? "ACP request failed")));
-      else pending.resolve(value.result);
+      this.complete(value.id, (pending) => {
+        if (isRecord(value.error)) {
+          const code = typeof value.error.code === "number" || typeof value.error.code === "string"
+            ? value.error.code
+            : undefined;
+          const raw = typeof value.error.message === "string" ? value.error.message : "ACP request failed";
+          const data = isRecord(value.error.data) ? JSON.stringify(value.error.data) : "";
+          if (isAuthenticationFailure(code, `${raw} ${data}`)) {
+            this.invalidateAuth();
+            pending.reject(new AcpError(withLoginHint(`WorkBuddy authentication failed: ${raw}`), pending.method, code));
+          } else {
+            pending.reject(new AcpError(raw, pending.method, code));
+          }
+        } else {
+          pending.resolve(value.result);
+        }
+      });
       return;
     }
     if (value.method === "session/update" && isRecord(value.params)) {
@@ -196,20 +382,52 @@ export class AcpClient {
     try {
       if (!this.options.onServerRequest) throw new Error(`Unsupported ACP server request: ${request.method}`);
       const result = await this.options.onServerRequest(request);
-      this.process.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: request.id, result })}\n`);
+      this.writeMessage({ jsonrpc: "2.0", id: request.id, result });
     } catch (error) {
-      this.process.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: request.id, error: { code: -32601, message: error instanceof Error ? error.message : String(error) } })}\n`);
+      this.writeMessage({
+        jsonrpc: "2.0",
+        id: request.id,
+        error: { code: -32601, message: error instanceof Error ? error.message : String(error) }
+      });
     }
   }
 
+  private writeMessage(value: unknown): void {
+    if (this.closed || this.process.stdin.destroyed || !this.process.stdin.writable) return;
+    try {
+      this.process.stdin.write(`${JSON.stringify(value)}\n`);
+    } catch {
+      // The process may have exited while the response was being sent.
+    }
+  }
+
+  private handleExit(error: Error): void {
+    if (this.exitNotified) {
+      this.failPending(error);
+      return;
+    }
+    this.exitNotified = true;
+    AcpClient.active.delete(this);
+    let finalError = error;
+    if (isAuthenticationFailure(undefined, this.stderrTail)) {
+      this.invalidateAuth();
+      finalError = new AcpError(withLoginHint("WorkBuddy authentication failed: Authentication required."), undefined, 401);
+    }
+    this.failPending(finalError);
+    if (!this.closed) this.options.onExit?.(finalError);
+  }
+
+  private invalidateAuth(): void {
+    if (this.authToken) invalidateStoredAuthSnapshot(this.authToken);
+  }
+
   private failPending(error: Error): void {
-    for (const pending of this.pending.values()) pending.reject(error);
-    this.pending.clear();
+    for (const [id, pending] of [...this.pending]) {
+      this.complete(id, (entry) => entry.reject(error));
+    }
   }
 }
 
-// ACP reports a rejected prompt as stopReason=refusal with the provider error in
-// _meta. Left unhandled, session_start would look successful with empty text.
 function refusalError(result: Record<string, unknown>): PromptRefusedError {
   const meta = isRecord(result._meta) ? result._meta : {};
   const raw = meta["codebuddy.ai/errorMessage"];
@@ -225,8 +443,8 @@ function refusalError(result: Record<string, unknown>): PromptRefusedError {
     }
   }
   const reason = details ? `${message} (${details})` : message;
-  const hint = /authentication required|not logged in|sign in/i.test(reason)
-    ? " Run workbuddy-subagent login; the WorkBuddy desktop login is not shared with standalone ACP."
+  const hint = isAuthenticationFailure(undefined, reason)
+    ? " Run workbuddy-subagent login (or workbuddy-t3 login for T3 Code); the WorkBuddy desktop login is not shared with standalone ACP."
     : "";
   return new PromptRefusedError(`WorkBuddy refused the prompt: ${reason}.${hint}`);
 }
@@ -235,9 +453,6 @@ export function extractUpdateText(updates: AcpUpdate[]): string {
   return updates
     .map((item) => {
       if (!isRecord(item.update)) return "";
-      // WorkBuddy emits both private reasoning chunks and user-visible message
-      // chunks through session/update. Only return the latter to the parent
-      // agent; forwarding thoughts would leak internal reasoning into results.
       if (item.update.sessionUpdate !== "agent_message_chunk") return "";
       return textFromContent(item.update.content);
     })

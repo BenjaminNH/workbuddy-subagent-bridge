@@ -5,9 +5,11 @@ import { createInterface } from "node:readline";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { codebuddyChildEnv } from "./acp-client.js";
+import { inspectStoredAuth } from "./auth-store.js";
 import { resolveCliPath } from "./cli-discovery.js";
 import { defaultProductConfigPath } from "./model-catalog.js";
 import { isAcpWireMessage } from "./acp-wire.js";
+import { killProcessTreeSync } from "./process-tree.js";
 import { applyProviderConfig, providerConfigHints } from "./provider-config.js";
 
 // T3 Code launches this file with Node and speaks ACP over stdio. Keep stdout
@@ -173,11 +175,15 @@ if (!resolution.found) {
   );
   process.exit(1);
 }
-// Reading the token here doubles as the login check; codebuddyChildEnv does the
-// same read for the child, and a second pass would hit the disk for nothing.
 const childEnv = codebuddyChildEnv(defaultProductConfigPath());
 if (!childEnv.CODEBUDDY_AUTH_TOKEN) {
-  process.stderr.write("WorkBuddy is not logged in. Run `workbuddy-t3 login` first.\n");
+  const auth = inspectStoredAuth();
+  const message = auth.status === "expired"
+    ? `WorkBuddy login expired at ${auth.expiresAt}. Run \`workbuddy-t3 login\` first.\n`
+    : auth.ok === false && auth.error
+      ? `${auth.error}\n`
+      : "WorkBuddy is not logged in. Run `workbuddy-t3 login` first.\n";
+  process.stderr.write(message);
   process.exit(1);
 }
 
@@ -228,7 +234,7 @@ function shutdown(exitCode = 0): void {
   if (!child.stdin.destroyed) child.stdin.end();
   graceTimer = setTimeout(() => {
     graceTimer = undefined;
-    if (child.exitCode === null && child.signalCode === null) child.kill();
+    if (child.exitCode === null && child.signalCode === null) killProcessTreeSync(child);
     killTimer = setTimeout(() => exitAfterFlush(exitCode), FORCE_EXIT_MS);
   }, SHUTDOWN_GRACE_MS);
 }
@@ -253,7 +259,7 @@ child.stdin.on("error", (error) => {
 process.once("SIGINT", () => shutdown(0));
 process.once("SIGTERM", () => shutdown(0));
 process.once("exit", () => {
-  if (!child.killed) child.kill();
+  killProcessTreeSync(child);
 });
 child.once("error", (error) => {
   process.stderr.write(`Failed to start WorkBuddy: ${error.message}\n`);
