@@ -27,6 +27,7 @@ export interface TaskRecord {
   modelId?: string;
   permissionMode: PermissionMode;
   reasoningEffort?: string;
+  contextWindow?: number;
   status: TaskStatus;
   acceptanceCriteria?: string;
   createdAt: string;
@@ -62,6 +63,7 @@ export interface SessionStartInput {
   modelId?: string;
   permissionMode?: PermissionMode;
   reasoningEffort?: string;
+  contextWindow?: number;
   acceptanceCriteria?: string;
   backend?: "auto" | BackendKind;
   waitForCompletion?: boolean;
@@ -76,4 +78,75 @@ export interface SessionResult {
   task: TaskRecord;
   text: string;
   updates: unknown[];
+}
+
+export type TraceEventType = "tool_call" | "tool_result" | "assistant_text" | "error";
+
+export interface TraceEvent {
+  timestamp: string;
+  type: TraceEventType;
+  toolName?: string;
+  callId?: string;
+  summary: string;
+  status?: string;
+  durationMs?: number;
+  filePath?: string;
+  source?: "memory" | "disk";
+}
+
+export interface TraceUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheHitRate: number;
+  apiCalls: number;
+  contextTokens?: number;
+}
+
+export interface ModelPricingInfo {
+  modelId?: string;
+  modelName?: string;
+  creditsMultiplier?: string;
+  note: string;
+}
+
+export interface TraceToolDigest {
+  timestamp: string;
+  type: "tool_call" | "tool_result" | "error";
+  toolName?: string;
+  summary: string;
+  status?: string;
+  durationMs?: number;
+}
+
+export interface ProgressSummary {
+  elapsedMs: number;
+  latestAction: string;
+  recentTools: TraceToolDigest[];
+  possiblyStalled: boolean;
+  stallHint?: string;
+}
+
+export interface ReportTraceSummary {
+  elapsedMs: number;
+  toolCalls: number;
+  filesTouched: string[];
+  usage: TraceUsage;
+}
+
+export interface SessionTraceOptions {
+  limit?: number;
+  includeText?: boolean;
+}
+
+export interface SessionTraceResult {
+  taskId: string;
+  sessionId: string | null;
+  status: TaskStatus;
+  modelId?: string;
+  elapsedMs: number;
+  filesTouched: string[];
+  usage: TraceUsage;
+  modelPricing: ModelPricingInfo;
+  events: TraceEvent[];
 }

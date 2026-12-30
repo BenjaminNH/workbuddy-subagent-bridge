@@ -37,6 +37,7 @@ export interface AcpClientOptions {
   noSessionPersistence?: boolean;
   onServerRequest?: (request: AcpServerRequest) => Promise<unknown>;
   onNotification?: (method: string, params: unknown) => void;
+  onSessionUpdate?: (update: AcpUpdate) => void;
   onExit?: (error: Error) => void;
 }
 
@@ -178,7 +179,13 @@ export class AcpClient {
       return;
     }
     if (value.method === "session/update" && isRecord(value.params)) {
-      this.updates.push({ sessionId: typeof value.params.sessionId === "string" ? value.params.sessionId : undefined, update: value.params.update, raw: value });
+      const update: AcpUpdate = {
+        sessionId: typeof value.params.sessionId === "string" ? value.params.sessionId : undefined,
+        update: value.params.update,
+        raw: value
+      };
+      this.updates.push(update);
+      this.options.onSessionUpdate?.(update);
     }
     if (typeof value.method === "string" && value.id === undefined) {
       this.options.onNotification?.(value.method, value.params);
